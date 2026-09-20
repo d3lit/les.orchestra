@@ -1,0 +1,13 @@
+[package]
+name = "orch-plugin"
+description = "les.orchestra: физически моделируемый контрабас как CLAP/VST3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+orch-core = { path = "../core" }
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git" }

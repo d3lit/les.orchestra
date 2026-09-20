@@ -1,0 +1,11 @@
+[package]
+name = "orch-core"
+description = "les.orchestra: realtime-ядро физического моделирования инструментов"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+assert_no_alloc = "1.1"

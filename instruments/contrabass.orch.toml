@@ -1,0 +1,242 @@
+# Паспорт инструмента les.orchestra — КОНТРАБАС 3/4, оркестровая установка
+# Всё в СИ. Числа — стартовые, правдоподобные для 3/4 баса; финальные приходят
+# из калибровки (lab/calibrate) по импульсному тесту реального инструмента.
+
+[meta]
+schema      = "orch/1"
+id          = "contrabass.orchestral.3-4"
+name        = "Контрабас 3/4 (оркестровый)"
+family      = "bowed-string"
+calibration = "uncalibrated"   # uncalibrated | fitted:<dataset-id>
+
+# ─────────────────────────────────────────────── СТРУНЫ
+# tension выводится из tuning, L и mu; задай любые два из трёх — третье решается.
+[strings]
+count        = 4
+scale_length = 1.050      # м, мензура (гайка → подставка)
+afterlength  = 0.180      # м, подставка → подгрифок (имеет свои моды)
+action_g     = 0.0075     # м, высота над грифом у G
+action_e     = 0.0110     # м, у E
+
+[[strings.string]]
+name       = "G2"
+tuning_hz  = 98.00
+mu         = 0.00708      # кг/м, линейная плотность
+tension    = 300.0        # Н
+EI         = 4.0e-4       # Н·м², изгибная жёсткость → инармоничность
+damp_air   = 0.35         # 1/с, вязкое сопротивление воздуха
+damp_int   = 2.0e-5       # внутренние потери материала (частотно-зависимые)
+core       = "steel-rope"
+winding    = "chrome-steel"
+
+[[strings.string]]
+name      = "D2"
+tuning_hz = 73.42
+mu        = 0.0126
+tension   = 300.0
+EI        = 6.5e-4
+damp_air  = 0.32
+damp_int  = 2.2e-5
+core      = "steel-rope"
+winding   = "chrome-steel"
+
+[[strings.string]]
+name      = "A1"
+tuning_hz = 55.00
+mu        = 0.0225
+tension   = 300.0
+EI        = 1.1e-3
+damp_air  = 0.30
+damp_int  = 2.5e-5
+core      = "steel-rope"
+winding   = "chrome-steel"
+
+[[strings.string]]
+name      = "E1"
+tuning_hz = 41.20
+mu        = 0.0401
+tension   = 300.0
+EI        = 1.9e-3
+damp_air  = 0.28
+damp_int  = 2.8e-5
+core      = "steel-rope"
+winding   = "chrome-steel"
+
+# Опции: [strings.extension] low_c = true  → C-машинка, диапазон до C1 (32.7 Гц)
+#        count = 5 + [[strings.string]] B0 = 30.87 Гц
+
+# ─────────────────────────────────────────────── МАТЕРИАЛЫ (ортотропные)
+# E1 — вдоль волокон, E2 — поперёк (радиально), G12 — сдвиг.
+# eta — коэффициент потерь; eta_slope — его рост с частотой (на декаду).
+[materials.spruce_top]
+label     = "Ель (Picea abies), резонансная"
+rho       = 420.0         # кг/м³
+E1        = 11.5e9        # Па
+E2        = 0.71e9
+G12       = 0.62e9
+nu12      = 0.37
+eta       = 0.011
+eta_slope = 0.15
+
+[materials.maple_back]
+label     = "Клён (Acer pseudoplatanus)"
+rho       = 650.0
+E1        = 11.0e9
+E2        = 1.90e9
+G12       = 1.10e9
+nu12      = 0.39
+eta       = 0.008
+eta_slope = 0.12
+
+[materials.ebony]
+label = "Эбен (гриф, подставка не из него)"
+rho   = 1150.0
+E1    = 17.0e9
+E2    = 2.4e9
+G12   = 1.6e9
+nu12  = 0.35
+eta   = 0.010
+
+# ─────────────────────────────────────────────── КОРПУС
+[body]
+outline       = "violin-corner"   # violin-corner | gamba-sloped | busetto
+body_length   = 1.120             # м
+upper_bout    = 0.520
+middle_bout   = 0.360
+lower_bout    = 0.660
+rib_height_up = 0.185             # обечайки у верхнего клоца
+rib_height_lo = 0.215             # у нижнего
+cavity_volume = 0.108             # м³ — считается из обвода и сводов, можно задать явно
+
+[body.top]
+material   = "spruce_top"
+arch_height = 0.026               # м, высота свода
+# Карта толщин: радиальные зоны от центра к краю (м). Это градуировка, а не одно число.
+thickness_map = { center = 0.0078, upper_bout = 0.0068, middle = 0.0062, lower_bout = 0.0070, edge = 0.0055 }
+
+[body.top.f_holes]
+style      = "violin"
+length     = 0.230                # м
+area       = 0.0068               # м² суммарно (обе) — главный драйвер A0
+center_x    = 0.115               # м от центральной оси
+center_y    = 0.060               # м от линии подставки (+ вверх)
+
+[body.top.bass_bar]
+material   = "spruce_top"
+length     = 0.840
+height_max = 0.042                # в центре
+height_end = 0.006
+width      = 0.014
+offset_x   = -0.058               # м от оси, под басовой ногой подставки
+
+[body.back]
+material    = "maple_back"
+arch_height = 0.022
+thickness_map = { center = 0.0072, upper_bout = 0.0060, middle = 0.0058, lower_bout = 0.0062, edge = 0.0050 }
+
+[body.ribs]
+material  = "maple_back"
+thickness = 0.0035
+linings   = true
+
+[body.soundpost]                  # душка — ±2 мм слышно
+material = "spruce_top"
+diameter = 0.016
+x        =  0.052                 # м от оси, под дискантовой ногой
+y        = -0.020                 # м, позади линии подставки
+preload  = 40.0                   # Н, преднатяг → жёсткость связи дека↔дно
+
+[body.varnish]
+mass_per_area = 0.35              # кг/м² — добавочная масса
+damping_add   = 0.004             # прибавка к eta
+
+# ─────────────────────────────────────────────── ПОДСТАВКА
+[bridge]
+material     = "maple_back"
+height       = 0.180              # м
+mass         = 0.082              # кг
+foot_spacing = 0.110              # м
+waist_width  = 0.024              # ширина талии → частота rocking-моды
+cutouts      = "french"           # french | german — геометрия вырезов
+adjusters    = true               # машинки на ногах (добавочная масса)
+mute         = { enabled = false, mass = 0.045, position = "top" }
+
+# ─────────────────────────────────────────────── ПОДГРИФОК, ГРИФ, ШЕЙКА
+[tailpiece]
+material   = "ebony"
+mass       = 0.240
+wire_stiff = 2.0e6                # Н/м, петля
+# afterlength настраивается так, чтобы моды подгрифка не сели на рабочие ноты
+
+[neck]
+material        = "maple_back"
+mass            = 1.9
+bending_freq    = 62.0            # Гц, первая изгибная мода шейки — влияет на низ
+bending_q       = 28.0
+fingerboard_mat = "ebony"
+fingerboard_len = 0.870
+
+# ─────────────────────────────────────────────── ВОЗДУХ И ИЗЛУЧЕНИЕ
+[air]
+temperature  = 20.0               # °C → скорость звука
+humidity     = 0.50               # доля; влияет и на E дерева (см. [environment])
+wall_compliance = 1.0             # 1.0 = стенки не абсолютно жёсткие (сдвигает A0 вниз)
+
+[radiation]
+model     = "multipole"           # point | multipole | measured-directivity
+mic_dist  = 1.2                   # м
+mic_angle = { az = 15.0, el = 10.0 }   # градусы от нормали к деке
+mic_model = "large-diaphragm-cardioid"
+
+[environment]
+temp_coeff_E   = -3.0e-4          # 1/°C, дрейф модуля с температурой
+humid_coeff_E  = -0.25            # на единицу доли влажности
+humid_coeff_rho = 0.08
+
+# ─────────────────────────────────────────────── СМЫЧОК И ЖЕСТ
+[bow]
+type          = "french"          # french | german
+hair_width    = 0.014             # м — конечная ширина контакта
+hair_count    = 220
+hair_tension  = 60.0              # Н
+rosin         = "dark-bass"       # профиль трения
+friction_model = "thermo-elastic" # coulomb | friedlander | thermo-elastic
+mu_static     = 0.85
+mu_dynamic    = 0.28
+rosin_wear    = 0.0               # 0…1, накапливается при игре
+
+[bow.defaults]                    # стартовая точка, дальше — из MPE/OSC
+force         = 1.6               # Н
+velocity      = 0.22              # м/с
+beta          = 0.075             # позиция x/L: 0.04 sul pont … 0.18 sul tasto
+tilt          = 12.0              # градусы наклона трости
+
+[pluck]
+finger_width  = 0.018             # м
+flesh_stiff   = 8.0e3             # Н/м
+nail          = 0.0               # 0 = мякоть, 1 = ноготь
+position      = 0.12              # x/L, у конца грифа
+
+# ─────────────────────────────────────────────── ДВИЖОК
+[engine]
+modes_max        = 200            # число резонаторов корпуса
+string_poles     = 2              # поперечные поляризации
+torsional        = true
+body_feedback    = true           # связь корпус → терминация струны (нужна для волка)
+sympathetic      = true           # открытые струны звучат от корпуса
+oversampling     = 2
+compiler         = "fast"         # fast | exact
+
+# ─────────────────────────────────────────────── ЦЕЛИ КАЛИБРОВКИ
+# ВНИМАНИЕ: это НЕ измерения. Числа взяты из опубликованных диапазонов для
+# контрабаса 3/4 и служат ориентиром масштаба. Жёсткие приёмочные допуски
+# включаются в M6, когда появится импульсный тест реального инструмента.
+# Текущее расхождение модели разобрано в docs/DECISIONS.md #3.
+[targets]
+status = "provisional-literature"   # provisional-literature | measured:<dataset>
+A0_hz       = 58.0                # ±2 %  — воздушная мода Гельмгольца
+B1_minus_hz = 96.0                # ±2 %
+B1_plus_hz  = 118.0               # ±2 %
+bridge_hill = [ 1100.0, 1900.0 ]  # Гц, форманты корпуса
+wolf_note   = "F#1"               # волк должен возникнуть САМ здесь, ±полутона
+inharm_B_E1 = 4.5e-5              # измеренная инармоничность нижней струны
