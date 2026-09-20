@@ -367,6 +367,8 @@ pub struct BowedWaveguide {
     hair_width: f64,
     hair_k: f64,
     hair_z: f64,
+    /// Глушилка у гайки: доля поглощения за оборот, 0 — струна свободна.
+    damper: f64,
 }
 
 impl BowedWaveguide {
@@ -415,7 +417,16 @@ impl BowedWaveguide {
             hair_width: 0.0,
             hair_k: HAIR_STIFFNESS,
             hair_z: 0.0,
+            damper: 0.0,
         })
+    }
+
+    /// Палец у гайки: доля энергии, снимаемой за оборот. 0 — струна свободна,
+    /// 0.5–0.9 — ладонь приглушает. Басист глушит струну, когда снимает смычок
+    /// или перехватывает её новой нотой; без этого звенящая струна тащит
+    /// корпус за собой и инструмент «не спадает» после конца фразы.
+    pub fn set_damper(&mut self, amount: f64) {
+        self.damper = amount.clamp(0.0, 0.95);
     }
 
     /// Включить ленту волоса конечной ширины. Ноль — точечный смычок.
@@ -566,7 +577,7 @@ impl BowedWaveguide {
         self.b_left.push(v_out);
 
         let nut_in = self.a_left.read(self.len_a);
-        let reflected = -self.loss.process(nut_in);
+        let reflected = -self.loss.process(nut_in) * (1.0 - self.damper);
         self.a_right.push(reflected);
 
         (self.z_string * (v_in - v_out), contact)

@@ -33,12 +33,70 @@ struct Engine {
     open_pitches: Vec<f64>,
     /// Выразительность по нотам: MPE или общие контроллеры.
     voices: Vec<Voice>,
+    /// Пальцы у гаек: глушат струну после снятия смычка и на перехвате.
+    dampers: Vec<Damper>,
     /// Общий подстрой в полутонах — колесо высоты тона.
     bend_semitones: f64,
     /// Общий подстрой в центах — ручка. Отдельно от колеса: разные вещи.
     master_cents: f64,
     /// Что накручено с контроллера поверх параметров.
     controls: Controls,
+}
+
+/// Палец у гайки. Живёт в противофазе к смычку: ложится, когда смычок снят,
+/// убирается, когда смычок встаёт. Без него снятая струна звенит секундами
+/// и тащит за собой корпус — инструмент «не спадает» после конца фразы.
+#[derive(Clone, Copy, Debug)]
+struct Damper {
+    level: f64,
+    target: f64,
+    /// Секунды на убрать палец (как атака смычка).
+    attack: f64,
+    /// Секунды на положить палец (как снятие смычка).
+    release: f64,
+}
+
+/// Полное приглушение: 0.85 за оборот на E1 — это T60 около полусекунды,
+/// как ладонь на струне, а не как рубильник.
+const DAMP_FULL: f64 = 0.85;
+
+impl Damper {
+    fn new(attack: f64, release: f64) -> Self {
+        Self { level: 0.0, target: 0.0, attack, release }
+    }
+
+    fn set_times(&mut self, attack: f64, release: f64) {
+        self.attack = attack.max(1e-3);
+        self.release = release.max(1e-3);
+    }
+
+    /// Ноту сняли — палец ложится.
+    fn press(&mut self) {
+        self.target = DAMP_FULL;
+    }
+
+    /// Ноту взяли — палец убирается.
+    fn lift(&mut self) {
+        self.target = 0.0;
+    }
+
+    /// Струну перехватили на лету — сначала мгновенно приглушить звенящую,
+    /// потом обычный подъём: так щелчок перестройки не вылетает наружу.
+    fn slap(&mut self) {
+        self.level = DAMP_FULL;
+    }
+
+    #[inline]
+    fn tick(&mut self, fs: f64) -> f64 {
+        let span = if self.target > self.level { self.release } else { self.attack };
+        let step = DAMP_FULL / (span * fs);
+        if self.level < self.target {
+            self.level = (self.level + step).min(self.target);
+        } else if self.level > self.target {
+            self.level = (self.level - step).max(self.target);
+        }
+        self.level
+    }
 }
 
 /// Состояние одной звучащей ноты сверх самого жеста.
@@ -273,6 +331,7 @@ impl Engine {
             held: vec![None; n],
             open_pitches: img.strings.iter().map(|s| s.f0).collect(),
             voices: vec![Voice::default(); n],
+            dampers: vec![Damper::new(attack as f64, release as f64); n],
             bend_semitones: 0.0,
             master_cents: 0.0,
             controls: Controls::default(),
@@ -302,6 +361,9 @@ impl Engine {
         let fs = self.instrument.fs();
         for ride in self.rides.iter_mut() {
             ride.set_times(fs, attack, release);
+        }
+        for damper in self.dampers.iter_mut() {
+            damper.set_times(attack, release);
         }
         self.instrument.set_rosin(rosin);
         self.instrument.set_body_damping(body);
@@ -409,6 +471,11 @@ impl Engine {
 
         // Струна занята — снимаем прежнюю ноту: играть две ноты на одной струне
         // физически нельзя, и подменять это лишним голосом было бы враньём.
+        // Звенящую струну перед перестройкой глушим: палец ложится раньше,
+        // чем сдвигается, иначе скачок строя слышен щелчком.
+        if self.held[i].is_some() {
+            self.dampers[i].slap();
+        }
         if self
             .instrument
             .set_string_frequency(i, fingering.pitch)
@@ -416,6 +483,7 @@ impl Engine {
         {
             return;
         }
+        self.dampers[i].lift();
         let beta = params.bow_position.value() as f64;
         self.instrument.set_string_position(i, beta);
 
@@ -447,14 +515,17 @@ impl Engine {
             if *held == Some(note) {
                 *held = None;
                 self.rides[i].stop();
+                // Смычок снят — палец ложится на струну, как у живого басиста.
+                self.dampers[i].press();
             }
         }
     }
 
     fn all_off(&mut self) {
-        for (i, held) in self.held.iter_mut().enumerate() {
-            *held = None;
+        for i in 0..self.held.len() {
+            self.held[i] = None;
             self.rides[i].stop();
+            self.dampers[i].press();
         }
     }
 
@@ -462,6 +533,11 @@ impl Engine {
     fn tick(&mut self) -> f64 {
         for (g, ride) in self.gestures.iter_mut().zip(self.rides.iter_mut()) {
             *g = ride.tick();
+        }
+        let fs = self.instrument.fs();
+        for (i, damper) in self.dampers.iter_mut().enumerate() {
+            let level = damper.tick(fs);
+            self.instrument.set_string_damper(i, level);
         }
         self.instrument.tick(&self.gestures)
     }
@@ -1153,6 +1229,41 @@ mod tests {
             after = after.max(engine.tick().abs());
         }
         assert!(after < peak, "после снятия смычка звук не спадает");
+    }
+
+    #[test]
+    fn a_flurry_of_keys_decays_after_release() {
+        // Воспроизведение живой игры: ноты идут шквалом, больше числа струн,
+        // включая клавиши выше диапазона контрабаса; струны перехватываются
+        // на лету, ещё звеня. После отпускания всего звук обязан затухнуть —
+        // смычок снят, энергии больше неоткуда взяться.
+        let img = image();
+        let params = OrchParams::default();
+        let fs = img.fs;
+        let mut engine = Engine::new(&img, fs, 0.02, 0.05).unwrap();
+
+        let flurry = [28u8, 33, 38, 45, 52, 60, 67, 72, 79, 84, 88, 91];
+        for &n in &flurry {
+            engine.note_on(n, 1.0, &params);
+            for _ in 0..(fs as usize / 10) {
+                engine.steer_all(&params);
+                let v = engine.tick();
+                assert!(v.is_finite(), "не конечное значение на ноте {n}");
+            }
+        }
+        for &n in &flurry {
+            engine.note_off(n);
+        }
+
+        let mut tail = 0.0f64;
+        for i in 0..(fs as usize * 4) {
+            let v = engine.tick();
+            assert!(v.is_finite(), "не конечное значение после отпускания, отсчёт {i}");
+            if i > fs as usize * 3 {
+                tail = tail.max(v.abs());
+            }
+        }
+        assert!(tail < 1e-3, "после снятия смычка не затухает: хвост {tail}");
     }
 
     #[test]

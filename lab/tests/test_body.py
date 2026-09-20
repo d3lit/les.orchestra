@@ -122,6 +122,28 @@ def test_damping_is_positive_and_grows_with_frequency(cb_modes):
     assert hi > lo
 
 
+def test_radiation_carries_energy_away(cb_modes):
+    """Излучение — это потеря: что прозвучало, то из моды ушло.
+
+    Без этого члена добротности выходили за сотню, и корпус «орёл» секундами
+    после снятия смычка. Монопольное излучение считается из того, что
+    компилятор уже знает: объёмного смещения и массы моды. Два следствия:
+    ни одна мода не звенит дольше восьми секунд, и моды с сильным
+    монопольным моментом затухают быстрее немых.
+    """
+    t60 = 6.0 * np.log(10.0) / cb_modes.alphas
+    worst = int(np.argmax(t60))
+    assert t60[worst] < 8.0, (
+        f"мода {cb_modes.freqs[worst]:.1f} Гц звенит {t60[worst]:.1f} с — "
+        "корпус не теряет энергию на излучение"
+    )
+
+    monopole = np.abs(cb_modes.volume_weight) / np.sqrt(np.maximum(cb_modes.modal_mass, 1e-30))
+    loud = monopole > np.median(monopole)
+    q = np.pi * cb_modes.freqs / cb_modes.alphas
+    assert q[loud].max() < q[~loud].max(), "излучающие моды обязаны затухать быстрее немых"
+
+
 def test_bridge_rocking_depends_on_mass_and_waist():
     heavy = body.BridgeSpec(0.120, 0.180, 0.110, 0.024, 11e9)
     light = body.BridgeSpec(0.060, 0.180, 0.110, 0.024, 11e9)

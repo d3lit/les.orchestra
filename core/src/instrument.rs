@@ -146,6 +146,13 @@ impl Instrument {
         }
     }
 
+    /// Палец у гайки: приглушить струну (0 — свободна, 0.5–0.9 — ладонь).
+    pub fn set_string_damper(&mut self, index: usize, amount: f64) {
+        if let Some(s) = self.strings.get_mut(index) {
+            s.set_damper(amount);
+        }
+    }
+
     /// Волновое сопротивление струны — нужно для прижима по Шелленгу.
     pub fn string_impedance(&self, index: usize) -> f64 {
         self.strings.get(index).map_or(0.0, |s| s.z_string)

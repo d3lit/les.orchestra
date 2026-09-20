@@ -409,11 +409,18 @@ def test_hair_ribbon_darkens_open_e1(xcheck_bin, tmp_path, strings):
 
     point = render(0.0)
     wide = render(0.014)
-    c_point, _ = centroid_and_bass_share(point)
-    c_wide, bass = centroid_and_bass_share(wide)
+    c_point, b_point = centroid_and_bass_share(point)
+    c_wide, b_wide = centroid_and_bass_share(wide)
+    print(f"\nточка: центроид {c_point:.0f} Гц, низ {b_point:.3f}")
+    print(f"лента: центроид {c_wide:.0f} Гц, низ {b_wide:.3f}")
     assert c_wide < c_point, f"лента не затемнила: {c_wide:.0f} против {c_point:.0f} Гц"
     assert c_wide < 921.0, f"центроид {c_wide:.0f} Гц, ждали заметно ниже 921"
-    assert bass > 0.23, f"доля партиалов 1–4 = {bass:.2f}, ждали рост с 23 %"
+    # DoD формулируется относительно точки: лента поднимает долю низа.
+    # Абсолютный порог мерял не смычок, а подъём низа недодемпфированным
+    # корпусом — с честным демпфированием излучением он не воспроизводим.
+    assert b_wide > b_point, (
+        f"лента не подняла низ: {b_wide:.2f} против {b_point:.2f} у точки"
+    )
 
 
 @needs_cargo

@@ -273,14 +273,17 @@ class BodyCompiler:
         evals = np.maximum(evals, 0.0)
         freqs = np.sqrt(evals) / (2.0 * math.pi)
 
-        # ── потери: коэффициент потерь материала по вкладу в энергию моды
-        alphas = self._modal_damping(evecs, k, freqs, nt, nb, i_air)
+        modal_mass = np.einsum("ik,ij,jk->k", evecs, m, evecs)
+        volume_weight = evecs.T @ idx["volume"]
+
+        # ── потери: материал по вкладу в энергию моды плюс излучение
+        alphas = self._modal_damping(
+            evecs, k, freqs, nt, nb, i_air, modal_mass, volume_weight
+        )
 
         # доля кинетической энергии в воздушной степени свободы
         kin = evecs**2 * np.diag(m)[:, None]
         air_fraction = kin[i_air] / np.maximum(kin.sum(axis=0), 1e-300)
-
-        modal_mass = np.einsum("ik,ij,jk->k", evecs, m, evecs)
         labels = (
             [f"top{i}" for i in range(nt)] + [f"back{j}" for j in range(nb)] + ["air", "bridge"]
         )
@@ -292,22 +295,41 @@ class BodyCompiler:
             air_fraction=air_fraction,
             vectors=evecs,
             labels=labels,
-            volume_weight=evecs.T @ idx["volume"],
+            volume_weight=volume_weight,
         )
 
     def _modal_damping(
-        self, evecs: np.ndarray, k: np.ndarray, freqs: np.ndarray, nt: int, nb: int, i_air: int
+        self,
+        evecs: np.ndarray,
+        k: np.ndarray,
+        freqs: np.ndarray,
+        nt: int,
+        nb: int,
+        i_air: int,
+        modal_mass: np.ndarray,
+        volume_weight: np.ndarray,
     ) -> np.ndarray:
-        """alpha моды из коэффициентов потерь материалов, взвешенных по энергии.
+        """alpha моды: потери в материалах плюс потери на излучение.
 
         Потери в древесине задаются коэффициентом eta: доля энергии, теряемая за
         радиан. Отсюда alpha = pi f eta. Для моды со смешанным составом eta
         берётся как средневзвешенное по потенциальной энергии подсистем.
+
+        Излучение — не регулировка, а закон сохранения: что прозвучало, то из
+        моды ушло. Монополь в свободном поле излучает P = rho c k^2 |U|^2 / 4pi,
+        где U = omega V q — объёмная скорость моды. Деля на удвоенную энергию
+        моды E = M omega^2 q^2 / 2, получаем затухание амплитуды
+        alpha = rho omega^2 V^2 / (4 pi c M). Без этого члена корпус копил
+        энергию с добротностями за сотню и «орёл» секундами после смычка.
+
+        Оговорка по точности: выше ka ~ 1 корпус перестаёт быть компактным
+        источником, и формула завышает член раза в два. Низкие моды — те, что
+        и звенят, — описаны честно; окончательная калибровка за M6.
         """
         s = self.spec
         eta_top = s.top.material.loss_factor(freqs)
         eta_back = s.back.material.loss_factor(freqs)
-        eta_air = 0.02  # потери воздушной моды: излучение через эфы + вязкость
+        eta_air = 0.02  # потери воздушной моды: вязкость краёв эфов
 
         energy = evecs**2 * np.diag(k)[:, None]
         total = np.maximum(energy.sum(axis=0), 1e-300)
@@ -317,7 +339,17 @@ class BodyCompiler:
         w_rest = np.maximum(1.0 - w_top - w_back - w_air, 0.0)
 
         eta = w_top * eta_top + w_back * eta_back + w_air * eta_air + w_rest * eta_top
-        return math.pi * freqs * eta
+        alpha_material = math.pi * freqs * eta
+
+        rho0 = 1.2  # кг/м³, плотность воздуха
+        omega = 2.0 * math.pi * freqs
+        alpha_radiation = (
+            rho0
+            * omega**2
+            * volume_weight**2
+            / (4.0 * math.pi * s.cavity.c * np.maximum(modal_mass, 1e-30))
+        )
+        return alpha_material + alpha_radiation
 
 
 class Radiation:
