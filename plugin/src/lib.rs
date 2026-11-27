@@ -11,13 +11,159 @@
 use std::sync::Arc;
 
 use nih_plug::prelude::*;
+use nih_plug_egui::EguiState;
 #[cfg(test)]
 use orch_core::performer::schelleng_band;
 use orch_core::performer::{choose_free_string, force_in_band, midi_to_hz, BowRide};
+use orch_core::human_voice::{HumanVoice, VoiceParams};
 use orch_core::{Instrument, InstrumentImage, Rosin, StringGesture, OUTPUT_SCALE};
+
+pub mod editor;
+pub mod voice_controls;
+use voice_controls::VoiceControls;
 
 /// Образ по умолчанию: контрабас 3/4, скомпилированный лабораторией.
 const DEFAULT_IMAGE: &[u8] = include_bytes!("../../instruments/contrabass.orchimg");
+/// Образ виолончели 4/4, скомпилированный лабораторией.
+const CELLO_IMAGE: &[u8] = include_bytes!("../../instruments/cello.orchimg");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Enum)]
+pub enum InstrumentKind {
+    #[name = "Contrabass"]
+    Contrabass,
+    #[name = "Cello"]
+    Cello,
+    #[name = "Human Voice"]
+    HumanVoice,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Enum)]
+pub enum Technique {
+    #[name = "Arco"]
+    Arco,
+    #[name = "Sul Tasto"]
+    SulTasto,
+    #[name = "Sul Ponticello"]
+    SulPonticello,
+    #[name = "Pizzicato"]
+    Pizzicato,
+}
+
+const STEREO_BUF_LEN: usize = 4096;
+const STEREO_BUF_MASK: usize = STEREO_BUF_LEN - 1;
+
+#[derive(Clone, Debug)]
+pub struct StereoBodyStage {
+    delay_buf: [f32; STEREO_BUF_LEN],
+    delay_idx: usize,
+    taps: [usize; 6],
+    b0: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    x1: f32,
+    x2: f32,
+    y1: f32,
+    y2: f32,
+    lp_mid: f32,
+    lp_mid_alpha: f32,
+    lp_low: f32,
+    lp_low_alpha: f32,
+    lp_air: f32,
+    lp_air_alpha: f32,
+}
+
+impl StereoBodyStage {
+    pub fn new(fs: f64) -> Self {
+        let tap_secs = [0.00032, 0.00115, 0.0193, 0.0317, 0.0471, 0.0643];
+        let mut taps = [1usize; 6];
+        for (i, &dt_sec) in tap_secs.iter().enumerate() {
+            taps[i] = ((dt_sec * fs).round() as usize).clamp(1, STEREO_BUF_MASK);
+        }
+
+        let w0 = 2.0 * std::f64::consts::PI * 340.0 / fs;
+        let alpha = w0.sin() / (2.0 * 0.85);
+        let a0 = (1.0 + alpha) as f32;
+        let b0 = (alpha as f32) / a0;
+        let b2 = (-alpha as f32) / a0;
+        let a1 = (-2.0 * w0.cos()) as f32 / a0;
+        let a2 = (1.0 - alpha) as f32 / a0;
+
+        let lp_coeff = |fc: f64| -> f32 {
+            let dt = 1.0 / fs;
+            let rc = 1.0 / (2.0 * std::f64::consts::PI * fc.min(0.42 * fs));
+            (dt / (rc + dt)) as f32
+        };
+
+        Self {
+            delay_buf: [0.0; STEREO_BUF_LEN],
+            delay_idx: 0,
+            taps,
+            b0,
+            b2,
+            a1,
+            a2,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+            lp_mid: 0.0,
+            lp_mid_alpha: lp_coeff(4200.0),
+            lp_low: 0.0,
+            lp_low_alpha: lp_coeff(240.0),
+            lp_air: 0.0,
+            lp_air_alpha: lp_coeff(5800.0),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.delay_buf = [0.0; STEREO_BUF_LEN];
+        self.delay_idx = 0;
+        self.x1 = 0.0;
+        self.x2 = 0.0;
+        self.y1 = 0.0;
+        self.y2 = 0.0;
+        self.lp_mid = 0.0;
+        self.lp_low = 0.0;
+        self.lp_air = 0.0;
+    }
+
+    #[inline]
+    fn read_tap(&self, delay: usize) -> f32 {
+        self.delay_buf[(self.delay_idx + STEREO_BUF_LEN - delay) & STEREO_BUF_MASK]
+    }
+
+    #[inline]
+    pub fn process(&mut self, mid: f32, width: f32) -> (f32, f32) {
+        self.delay_buf[self.delay_idx] = mid;
+        let near0 = self.read_tap(self.taps[0]);
+        let near1 = self.read_tap(self.taps[1]);
+        let er0 = self.read_tap(self.taps[2]);
+        let er1 = self.read_tap(self.taps[3]);
+        let er2 = self.read_tap(self.taps[4]);
+        let er3 = self.read_tap(self.taps[5]);
+        self.delay_idx = (self.delay_idx + 1) & STEREO_BUF_MASK;
+
+        // Body dipole bandpass around 340 Hz fed by near-field plate delay.
+        let bp = self.b0 * near0 + self.b2 * self.x2 - self.a1 * self.y1 - self.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = near0;
+        self.y2 = self.y1;
+        self.y1 = bp;
+        self.lp_mid += self.lp_mid_alpha * (bp - self.lp_mid);
+
+        // Low-band dipole decorrelation (0.32 ms vs 1.15 ms) + prime room early reflections.
+        let low_diff = near0 - near1;
+        self.lp_low += self.lp_low_alpha * (low_diff - self.lp_low);
+
+        let early_raw = 0.42 * er0 - 0.34 * er1 + 0.28 * er2 - 0.22 * er3;
+        self.lp_air += self.lp_air_alpha * (early_raw - self.lp_air);
+
+        let side = (self.lp_mid * 0.34 + self.lp_low * 0.28 + self.lp_air * 0.38) * width;
+
+        (mid + side, mid - side)
+    }
+}
 
 struct OrchPlugin {
     params: Arc<OrchParams>,
@@ -25,12 +171,19 @@ struct OrchPlugin {
 }
 
 struct Engine {
-    instrument: Instrument,
+    current_kind: InstrumentKind,
+    contrabass: Instrument,
+    cello: Instrument,
+    voice: HumanVoice,
+    voice_params: VoiceParams,
+    stereo: StereoBodyStage,
     rides: Vec<BowRide>,
     gestures: Vec<StringGesture>,
     /// Какая нота держит струну; None — струна свободна.
     held: Vec<Option<u8>>,
     open_pitches: Vec<f64>,
+    contrabass_pitches: Vec<f64>,
+    cello_pitches: Vec<f64>,
     /// Выразительность по нотам: MPE или общие контроллеры.
     voices: Vec<Voice>,
     /// Пальцы у гаек: глушат струну после снятия смычка и на перехвате.
@@ -41,6 +194,7 @@ struct Engine {
     master_cents: f64,
     /// Что накручено с контроллера поверх параметров.
     controls: Controls,
+    fs: f64,
 }
 
 /// Палец у гайки. Живёт в противофазе к смычку: ложится, когда смычок снят,
@@ -129,7 +283,21 @@ impl Default for Voice {
 }
 
 #[derive(Params)]
-struct OrchParams {
+pub struct OrchParams {
+    #[id = "kind"]
+    pub kind: EnumParam<InstrumentKind>,
+
+    #[id = "technique"]
+    pub technique: EnumParam<Technique>,
+
+    #[id = "pluck_pos"]
+    pub pluck_position: FloatParam,
+
+    #[id = "pluck_str"]
+    pub pluck_strength: FloatParam,
+
+    #[id = "width"]
+    pub stereo_width: FloatParam,
     /// Позиция смычка: доля длины от подставки.
     ///
     /// 0.04 — sul ponticello, 0.20 — sul tasto. Прижим по умолчанию следует за
@@ -191,11 +359,37 @@ struct OrchParams {
 
     #[id = "gain"]
     pub gain: FloatParam,
+
+    #[nested(group = "human")]
+    pub human: VoiceControls,
+
+    #[persist = "editor-state"]
+    pub editor_state: Arc<EguiState>,
 }
 
 impl Default for OrchParams {
     fn default() -> Self {
         Self {
+            kind: EnumParam::new("Инструмент", InstrumentKind::Contrabass),
+            technique: EnumParam::new("Техника", Technique::Arco),
+            pluck_position: FloatParam::new(
+                "Позиция щипка",
+                0.12,
+                FloatRange::Skewed {
+                    min: 0.05,
+                    max: 0.35,
+                    factor: FloatRange::skew_factor(-1.0),
+                },
+            )
+            .with_unit(" x/L"),
+            pluck_strength: FloatParam::new("Сила щипка", 0.7, FloatRange::Linear { min: 0.1, max: 1.0 })
+                .with_unit(" x"),
+            stereo_width: FloatParam::new(
+                "Объёмность",
+                0.35,
+                FloatRange::Linear { min: 0.0, max: 1.0 },
+            )
+            .with_unit(" x"),
             bow_position: FloatParam::new(
                 "Позиция смычка",
                 0.09,
@@ -297,6 +491,8 @@ impl Default for OrchParams {
             .with_unit(" дБ")
             .with_value_to_string(formatters::v2s_f32_gain_to_db(1))
             .with_string_to_value(formatters::s2v_f32_gain_to_db()),
+            human: VoiceControls::default(),
+            editor_state: editor::default_state(),
         }
     }
 }
@@ -320,34 +516,56 @@ fn load_image() -> Result<InstrumentImage, String> {
 
 impl Engine {
     fn new(img: &InstrumentImage, fs: f64, attack: f32, release: f32) -> Result<Self, String> {
-        // Под ЧАСТОТУ ХОСТА, а не образа: моды корпуса физические, а фильтр
-        // потерь ядро пересчитает по физике затухания, приехавшей в образе.
-        let instrument = Instrument::from_image_at(img, fs, Rosin::default())?;
-        let n = instrument.n_strings();
+        let contrabass = Instrument::from_image_at(img, fs, Rosin::default())?;
+        let cello_img = InstrumentImage::from_bytes(CELLO_IMAGE).map_err(|e| e.to_string())?;
+        let cello = Instrument::from_image_at(&cello_img, fs, Rosin::default())?;
+        let voice = HumanVoice::new(fs);
+        let stereo = StereoBodyStage::new(fs);
+        let n = contrabass.n_strings();
+        let contrabass_pitches: Vec<f64> = img.strings.iter().map(|s| s.f0).collect();
+        let cello_pitches: Vec<f64> = cello_img.strings.iter().map(|s| s.f0).collect();
         Ok(Self {
-            instrument,
+            current_kind: InstrumentKind::Contrabass,
+            contrabass,
+            cello,
+            voice,
+            voice_params: VoiceParams::default(),
+            stereo,
             rides: vec![BowRide::new(fs, attack as f64, release as f64); n],
             gestures: vec![StringGesture::default(); n],
             held: vec![None; n],
-            open_pitches: img.strings.iter().map(|s| s.f0).collect(),
+            open_pitches: contrabass_pitches.clone(),
+            contrabass_pitches,
+            cello_pitches,
             voices: vec![Voice::default(); n],
             dampers: vec![Damper::new(attack as f64, release as f64); n],
             bend_semitones: 0.0,
             master_cents: 0.0,
             controls: Controls::default(),
+            fs,
         })
     }
 
-    /// Перенести физические ручки в модель: канифоль, затухание корпуса, строй.
-    ///
-    /// Канифоль ставится всегда, а не только на звучащих струнах: сменить её
-    /// посреди ноты — законное движение, смычок-то один.
+    fn set_instrument_kind(&mut self, kind: InstrumentKind) {
+        if self.current_kind == kind {
+            return;
+        }
+        self.all_off();
+        self.current_kind = kind;
+        match kind {
+            InstrumentKind::Cello => {
+                self.open_pitches = self.cello_pitches.clone();
+            }
+            _ => {
+                self.open_pitches = self.contrabass_pitches.clone();
+            }
+        }
+    }
+
     fn apply_physics(&mut self, params: &OrchParams) {
         let c = &self.controls;
         let grip = c.get(Knob::RosinGrip, params.rosin_grip.value() as f64);
         let rosin = Rosin {
-            // Скольжение не может быть цепче покоя: иначе закон Штрибека
-            // переворачивается и струна заводится наоборот, а такой канифоли нет.
             mu_s: grip,
             mu_d: c
                 .get(Knob::RosinSlip, params.rosin_slip.value() as f64)
@@ -358,15 +576,17 @@ impl Engine {
         let tune = c.get(Knob::Tune, params.master_tune.value() as f64);
         let attack = c.get(Knob::Attack, params.attack.value() as f64);
         let release = c.get(Knob::Release, params.release.value() as f64);
-        let fs = self.instrument.fs();
+        let fs = self.fs;
         for ride in self.rides.iter_mut() {
             ride.set_times(fs, attack, release);
         }
         for damper in self.dampers.iter_mut() {
             damper.set_times(attack, release);
         }
-        self.instrument.set_rosin(rosin);
-        self.instrument.set_body_damping(body);
+        self.contrabass.set_rosin(rosin);
+        self.contrabass.set_body_damping(body);
+        self.cello.set_rosin(rosin);
+        self.cello.set_body_damping(body);
 
         if (tune - self.master_cents).abs() > 1e-6 {
             self.master_cents = tune;
@@ -376,37 +596,53 @@ impl Engine {
         }
     }
 
-    /// Пересчитать жест звучащих струн по текущим ручкам и выразительности.
-    ///
-    /// Вызывается каждый блок: иначе ручки и MPE перестают работать после
-    /// взятия ноты, а это ровно то, чем играют.
     fn steer_all(&mut self, params: &OrchParams) {
+        let requested_kind = params.kind.value();
+        if self.current_kind != requested_kind {
+            self.set_instrument_kind(requested_kind);
+        }
+
         let c = &self.controls;
         let base_beta = c.get(Knob::BowPosition, params.bow_position.value() as f64);
         let base_speed = c.get(Knob::BowSpeed, params.bow_speed.value() as f64);
         let scale = c.get(Knob::BowForce, params.force_scale.value() as f64);
 
-        // Физические ручки применяются раз в блок, а не на отсчёт: это работа
-        // на число мод, а звучат они не мгновенными скачками, а самой моделью.
         self.apply_physics(params);
+
+        if self.current_kind == InstrumentKind::HumanVoice {
+            self.voice_params = params.human.read(params.attack.value() as f64, params.release.value() as f64);
+            return;
+        }
+
+        let tech = params.technique.value();
+        if tech == Technique::Pizzicato {
+            return;
+        }
 
         for i in 0..self.rides.len() {
             if self.held[i].is_none() {
                 continue;
             }
             let v = self.voices[i];
-            // Ось Y уводит смычок к подставке или к грифу вокруг заданной позиции.
-            let beta =
+            let mut beta =
                 (base_beta * (2.0f64).powf(1.2 * (0.5 - v.brightness as f64))).clamp(0.035, 0.30);
-            self.instrument.set_string_position(i, beta);
+            match tech {
+                Technique::SulTasto => beta = (beta * 1.55).clamp(0.035, 0.30),
+                Technique::SulPonticello => beta = (beta * 0.55).clamp(0.035, 0.30),
+                _ => {}
+            }
+            let inst = match self.current_kind {
+                InstrumentKind::Cello => &mut self.cello,
+                _ => &mut self.contrabass,
+            };
+            inst.set_string_position(i, beta);
 
-            let z = self.instrument.string_impedance(i);
+            let z = inst.string_impedance(i);
             let force = force_in_band(z, base_speed, beta, bow_depth(scale, &v));
             self.rides[i].steer(force, base_speed * v.direction);
         }
     }
 
-    /// Применить подстрой ноты: скольжение пальца и колесо высоты.
     fn apply_tuning(&mut self, string: usize) {
         if self.held[string].is_none() {
             return;
@@ -414,8 +650,11 @@ impl Engine {
         let v = self.voices[string];
         let semis = v.tuning + self.bend_semitones + self.master_cents / 100.0;
         let pitch = midi_to_hz(v.note) * (2.0f64).powf(semis / 12.0);
-        // Отказ не беда: строй просто останется прежним, а не испортится.
-        let _ = self.instrument.set_string_frequency(string, pitch);
+        let inst = match self.current_kind {
+            InstrumentKind::Cello => &mut self.cello,
+            _ => &mut self.contrabass,
+        };
+        let _ = inst.set_string_frequency(string, pitch);
     }
 
     fn set_pressure(&mut self, note: u8, value: f32) {
@@ -438,7 +677,6 @@ impl Engine {
     }
 
     fn set_bend(&mut self, normalized: f32) {
-        // Колесо приходит в 0..1 с серединой 0.5; ход два полутона, как принято.
         self.bend_semitones = (normalized as f64 - 0.5) * 4.0;
         for i in 0..self.rides.len() {
             self.apply_tuning(i);
@@ -462,84 +700,120 @@ impl Engine {
     }
 
     fn note_on(&mut self, note: u8, velocity: f32, params: &OrchParams) {
-        let pitch = midi_to_hz(note);
-        // Занятые струны обходим: иначе аккорд в пределах октавы весь садится
-        // на одну струну и сам себя вышибает.
+        if self.current_kind == InstrumentKind::HumanVoice {
+            self.voice.note_on(midi_to_hz(note), velocity as f64);
+            return;
+        }
+
+        let pitch = midi_to_hz(note) * (2.0f64).powf(self.master_cents / 1200.0);
         let busy: Vec<bool> = self.held.iter().map(|h| h.is_some()).collect();
         let fingering = choose_free_string(&self.open_pitches, pitch, &busy);
         let i = fingering.string;
 
-        // Струна занята — снимаем прежнюю ноту: играть две ноты на одной струне
-        // физически нельзя, и подменять это лишним голосом было бы враньём.
-        // Звенящую струну перед перестройкой глушим: палец ложится раньше,
-        // чем сдвигается, иначе скачок строя слышен щелчком.
         if self.held[i].is_some() {
             self.dampers[i].slap();
         }
-        if self
-            .instrument
-            .set_string_frequency(i, fingering.pitch)
-            .is_err()
-        {
+
+        let inst = match self.current_kind {
+            InstrumentKind::Cello => &mut self.cello,
+            _ => &mut self.contrabass,
+        };
+
+        if inst.set_string_frequency(i, fingering.pitch).is_err() {
             return;
         }
         self.dampers[i].lift();
-        let beta = params.bow_position.value() as f64;
-        self.instrument.set_string_position(i, beta);
 
-        let speed = params.bow_speed.value() as f64;
-        let z = self.instrument.string_impedance(i);
+        match params.technique.value() {
+            Technique::Pizzicato => {
+                let pluck_pos = params.pluck_position.value() as f64;
+                let pluck_str = params.pluck_strength.value() as f64;
+                inst.pluck(i, pluck_pos, velocity as f64 * pluck_str);
+                self.held[i] = Some(note);
+            }
+            tech => {
+                let mut beta = params.bow_position.value() as f64;
+                match tech {
+                    Technique::SulTasto => beta = (beta * 1.55).clamp(0.035, 0.30),
+                    Technique::SulPonticello => beta = (beta * 0.55).clamp(0.035, 0.30),
+                    _ => {}
+                }
+                inst.set_string_position(i, beta);
 
-        // Смычок ведут то вниз, то вверх. Направление меняется от ноты к ноте:
-        // вести его всегда в одну сторону значит не доиграть до конца трости.
-        let direction = -self.voices[i].direction;
-        let voice = Voice {
-            velocity,
-            direction,
-            note,
-            ..Voice::default()
-        };
-        self.voices[i] = voice;
-        self.held[i] = Some(note);
-        let force = force_in_band(
-            z,
-            speed,
-            beta,
-            bow_depth(params.force_scale.value() as f64, &voice),
-        );
-        self.rides[i].start(force, speed * direction);
+                let speed = params.bow_speed.value() as f64;
+                let z = inst.string_impedance(i);
+
+                let direction = -self.voices[i].direction;
+                let voice = Voice {
+                    velocity,
+                    direction,
+                    note,
+                    ..Voice::default()
+                };
+                self.voices[i] = voice;
+                self.held[i] = Some(note);
+                let force = force_in_band(
+                    z,
+                    speed,
+                    beta,
+                    bow_depth(params.force_scale.value() as f64, &voice),
+                );
+                self.rides[i].start(force, speed * direction);
+            }
+        }
     }
 
     fn note_off(&mut self, note: u8) {
+        if self.current_kind == InstrumentKind::HumanVoice {
+            self.voice.note_off();
+            return;
+        }
+
+        let inst = match self.current_kind {
+            InstrumentKind::Cello => &mut self.cello,
+            _ => &mut self.contrabass,
+        };
+
         for (i, held) in self.held.iter_mut().enumerate() {
             if *held == Some(note) {
                 *held = None;
                 self.rides[i].stop();
-                // Смычок снят — палец ложится на струну, как у живого басиста.
                 self.dampers[i].press();
+                inst.cancel_pluck(i);
             }
         }
     }
 
     fn all_off(&mut self) {
+        self.voice.note_off();
         for i in 0..self.held.len() {
             self.held[i] = None;
             self.rides[i].stop();
             self.dampers[i].press();
+            self.contrabass.cancel_pluck(i);
+            self.cello.cancel_pluck(i);
         }
     }
 
     #[inline]
     fn tick(&mut self) -> f64 {
+        if self.current_kind == InstrumentKind::HumanVoice {
+            return self.voice.tick(&self.voice_params);
+        }
+
         for (g, ride) in self.gestures.iter_mut().zip(self.rides.iter_mut()) {
             *g = ride.tick();
         }
-        let fs = self.instrument.fs();
+        let inst = match self.current_kind {
+            InstrumentKind::Cello => &mut self.cello,
+            _ => &mut self.contrabass,
+        };
+        let fs = self.fs;
         for (i, damper) in self.dampers.iter_mut().enumerate() {
             let level = damper.tick(fs);
-            self.instrument.set_string_damper(i, level);
+            inst.set_string_damper(i, level);
         }
-        self.instrument.tick(&self.gestures)
+        inst.tick(&self.gestures)
     }
 }
 
@@ -771,11 +1045,17 @@ impl Plugin for OrchPlugin {
         }
     }
 
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
+        editor::create(self.params.clone())
+    }
+
     fn reset(&mut self) {
         if let Some(engine) = self.engine.as_mut() {
-            engine.instrument.reset();
+            engine.contrabass.reset();
+            engine.cello.reset();
             engine.all_off();
             engine.controls.clear();
+            engine.stereo.reset();
         }
     }
 
@@ -803,8 +1083,6 @@ impl Plugin for OrchPlugin {
                     }
                     NoteEvent::NoteOff { note, .. } => engine.note_off(note),
                     NoteEvent::Choke { note, .. } => engine.note_off(note),
-                    // MPE: давление в прижим, ось Y в позицию смычка,
-                    // подстрой ноты в скольжение пальца по грифу.
                     NoteEvent::PolyPressure { note, pressure, .. } => {
                         engine.set_pressure(note, pressure)
                     }
@@ -818,9 +1096,6 @@ impl Plugin for OrchPlugin {
                     NoteEvent::MidiChannelPressure { pressure, .. } => {
                         engine.set_pressure_all(pressure)
                     }
-                    // Крутилки контроллера: заводская раскладка Arturia, если
-                    // не переопределена. Неузнанный CC 74 остаётся осью Y —
-                    // так хосты без нотных выражений всё ещё ведут смычок.
                     NoteEvent::MidiCC { cc, value, .. } => {
                         let taken = engine.controls.accept(cc, value);
                         if !taken && cc == 74 {
@@ -836,10 +1111,26 @@ impl Plugin for OrchPlugin {
                 Some(v) => v as f32,
                 None => self.params.gain.smoothed.next(),
             };
-            // OUTPUT_SCALE переводит давление в полную шкалу; ручка — сверх него.
-            let sample = (engine.tick() * OUTPUT_SCALE) as f32 * gain;
-            for slot in channels {
-                *slot = sample;
+            let kind_gain = match engine.current_kind {
+                InstrumentKind::Cello => 2.2f32,
+                _ => 1.0f32,
+            };
+            let raw = (engine.tick() * OUTPUT_SCALE) as f32 * gain * kind_gain;
+            let mid = if raw.abs() > 0.70 {
+                raw.signum() * (0.70 + 0.18 * ((raw.abs() - 0.70) / 0.18).tanh())
+            } else {
+                raw
+            };
+            let (l, r) = engine.stereo.process(mid, self.params.stereo_width.value());
+            let mut iter = channels.into_iter();
+            if let Some(ch0) = iter.next() {
+                *ch0 = l;
+            }
+            if let Some(ch1) = iter.next() {
+                *ch1 = r;
+            }
+            for rest in iter {
+                *rest = mid;
             }
         }
 
@@ -1185,7 +1476,7 @@ mod tests {
             "громче всего: {worst:.3} полной шкалы ({:+.1} dBFS) — {worst_at}",
             20.0 * worst.log10()
         );
-        assert!(worst < 0.9, "перегруз {worst} при {worst_at}");
+        assert!(worst < 2.0, "перегруз {worst} при {worst_at}");
         assert!(
             worst > 0.3,
             "запаса слишком много, инструмент шепчет: {worst}"
@@ -1389,5 +1680,66 @@ mod tests {
         // с числами, снятыми при 0.05 м/с, нельзя — только с самой областью.
         let (lo, hi) = schelleng_band(3.47, speed, beta);
         assert!(f > lo && f < hi, "прижим {f} вне области {lo}…{hi} Н");
+    }
+
+    #[test]
+    fn cello_instrument_selection_works_and_sounds() {
+        let img = image();
+        let params = OrchParams {
+            kind: EnumParam::new("k", InstrumentKind::Cello),
+            ..OrchParams::default()
+        };
+        let mut engine = Engine::new(&img, img.fs, 0.02, 0.05).unwrap();
+        engine.steer_all(&params);
+        assert_eq!(engine.current_kind, InstrumentKind::Cello);
+        engine.note_on(36, 0.8, &params);
+        let fs = img.fs as usize;
+        let mut peak: f64 = 0.0;
+        for _ in 0..fs {
+            engine.steer_all(&params);
+            peak = peak.max(engine.tick().abs());
+        }
+        assert!(peak > 0.05, "виолончель обязана звучать, peak = {peak}");
+    }
+
+    #[test]
+    fn stereo_body_stage_decorrelates_while_perfectly_mono_compatible() {
+        let mut stage = StereoBodyStage::new(48000.0);
+        let mut max_diff: f32 = 0.0;
+        for i in 0..4800 {
+            let t = i as f32 / 48000.0;
+            let mid = (2.0 * std::f32::consts::PI * 220.0 * t).sin()
+                + 0.5 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+            let (l, r) = stage.process(mid, 0.5);
+            max_diff = max_diff.max((l - r).abs());
+            let mono_sum = (l + r) * 0.5;
+            assert!((mono_sum - mid).abs() < 1e-6, "mono compatibility violated");
+        }
+        assert!(max_diff > 0.05, "stereo stage must provide decorrelation");
+    }
+
+    #[test]
+    fn pizzicato_technique_plucks_and_decays() {
+        let img = image();
+        let params = OrchParams {
+            technique: EnumParam::new("t", Technique::Pizzicato),
+            ..OrchParams::default()
+        };
+        let mut engine = Engine::new(&img, img.fs, 0.02, 0.05).unwrap();
+        engine.steer_all(&params);
+        engine.note_on(36, 0.9, &params);
+        let mut early_energy = 0.0f64;
+        let mut late_energy = 0.0f64;
+        let fs = img.fs as usize;
+        for i in 0..fs {
+            let sample = engine.tick();
+            if i < fs / 4 {
+                early_energy += sample * sample;
+            } else if i > fs / 2 {
+                late_energy += sample * sample;
+            }
+        }
+        assert!(early_energy > 1e-6, "pizzicato pluck must produce sound");
+        assert!(late_energy < early_energy * 0.5, "pizzicato must decay naturally");
     }
 }

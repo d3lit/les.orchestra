@@ -22,6 +22,7 @@ pub mod physics;
 pub mod resonator;
 pub mod string;
 pub mod waveguide;
+pub mod human_voice;
 
 pub use body::{ModalBody, Radiation};
 pub use compile::{design_loop_loss, firwin2};

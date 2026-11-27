@@ -127,15 +127,29 @@ class LoopLoss:
         if numtaps % 2 == 0:
             numtaps += 1
         grid = np.linspace(0.0, fs / 2.0, 2048)
+        norm_f = grid / (fs / 2.0)
         target = physics.loop_gain(grid, f0, damp_air, damp_int, q_floor)
         target = np.clip(target, 0.0, 0.9995)
         target[-1] = 0.0
 
-        self.taps = signal.firwin2(numtaps, grid / (fs / 2.0), target, window="hamming")
-        _, h = signal.freqz(self.taps, worN=2048)
-        peak = float(np.max(np.abs(h)))
+        c = (numtaps - 1) // 2
+        m = np.arange(1, c + 1, dtype=np.float64)
+        cos_grid = np.cos(np.pi * np.outer(norm_f[:-1], m))
+
+        corr = target.copy()
+        taps = signal.firwin2(numtaps, norm_f, corr, window="hamming")
+        for _ in range(2):
+            h0 = taps[c] + 2.0 * (cos_grid @ taps[c + 1 :])
+            corr[:-1] = np.clip(corr[:-1] + (target[:-1] - h0), 0.0, 0.9999)
+            corr[-1] = 0.0
+            taps = signal.firwin2(numtaps, norm_f, corr, window="hamming")
+
+        chk_x = np.linspace(0.0, 1.0, 4096)
+        chk_h = taps[c] + 2.0 * (np.cos(np.pi * np.outer(chk_x, m)) @ taps[c + 1 :])
+        peak = float(np.max(np.abs(chk_h)))
         if peak >= 0.9999:  # петля обязана быть пассивной
-            self.taps = self.taps * (0.9995 / peak)
+            taps = taps * (0.9995 / peak)
+        self.taps = taps
 
         self.delay = (numtaps - 1) / 2.0
         self._n = numtaps
@@ -251,8 +265,10 @@ class BowedWaveguide:
         self.beta = float(np.clip(beta, 0.01, 0.45))
         filt = getattr(self, "loss", None)
         extra = filt.delay if filt is not None else 0.0
-        self.len_b = max(self.beta * self._round_trip / 2.0, 4.0)
-        self.len_a = max((self._round_trip - extra) / 2.0 - self.len_b, 4.0)
+        n_hair = getattr(self, "_hair_n", 1)
+        shrink = n_hair / 2.0 if n_hair > 1 else 0.0
+        self.len_b = max(self.beta * self._round_trip / 2.0 - shrink, 2.0)
+        self.len_a = max((self._round_trip - extra) / 2.0 - 2.0 * shrink - self.len_b, 2.0)
 
     def set_frequency(self, f0: float) -> None:
         self._round_trip = self.fs / f0
@@ -503,20 +519,10 @@ class BowedInstrument:
 
 
 class WideBow:
-    """Смычок конечной ширины: цепочка контактных точек внутри пятна.
+    """Взаимное (пассивное) распределённое пятно смычка конечной ширины.
 
-    Наивное усреднение приходящих волн (пробовали, docs/DECISIONS.md #5) делает
-    хуже — сглаживание несогласовано с впрыском силы и подкачивает энергию.
-    Честная схема: пятно шириной w это N = w/c*fs точек на струне, между
-    соседними — задержка в один отсчёт. У каждой точки свой прижим F/N и свой
-    решатель трения; общая сила на струне есть сумма по точкам.
-
-    Зачем: угол Гельмгольца, проходя под лентой, размазывается по её ширине.
-    Именно это в реальности гасит вторичные срывы от отражений — точечный
-    смычок их не гасит ничем.
-
-    Пружина волоса на каждой точке — docs/DECISIONS.md #8: без неё атака
-    тянется, и дискретизация пятна вырождается, если N растёт.
+    N точек задержки с симметричным окном w_i ~ sin(pi*(i+1)/(N+1)).
+    Чистые линии задержки без внутренней паразитной обратной связи.
     """
 
     def __init__(
@@ -527,54 +533,134 @@ class WideBow:
         stiffness: float = HAIR_STIFFNESS,
     ) -> None:
         self.n = max(1, int(n_points))
+        idx = np.arange(1, self.n + 1, dtype=np.float64)
+        w = np.sin(math.pi * idx / (self.n + 1.0))
+        self.w = w / float(np.sum(w))
+        self.w2 = float(np.sum(self.w * self.w))
         self.y = admittance
         self.push_gain = admittance  # доля, уходящая в поперечную петлю
         self.fs = float(fs)
         self.k = float(stiffness)
-        self.r = np.zeros(self.n)  # правобегущие волны перед каждой точкой
-        self.l = np.zeros(self.n)  # левобегущие
+        self.r = np.zeros(self.n)
+        self.l = np.zeros(self.n)
+        self.p_hist = np.zeros(self.n)
         self.v_rel = np.zeros(self.n)
         self.force = np.zeros(self.n)
-        self.z = np.zeros(self.n)
+        self.z = 0.0
 
     def reset(self) -> None:
         self.r[:] = 0.0
         self.l[:] = 0.0
+        self.p_hist[:] = 0.0
         self.v_rel[:] = 0.0
-        self.z[:] = 0.0
+        self.force[:] = 0.0
+        self.z = 0.0
 
     def step(self, v_from_nut: float, v_from_bridge: float, v_bow: float, force_n: float, rosin):
         """Один отсчёт. Возвращает (волна к подставке, волна к гайке, полная сила)."""
         from .bow import solve_friction
 
         n = self.n
+        if n > 1:
+            self.r[1:] = self.r[:-1]
+            self.l[:-1] = self.l[1:]
+            self.p_hist[1:] = self.p_hist[:-1]
         self.r[0] = v_from_nut
         self.l[n - 1] = v_from_bridge
 
-        f_per = force_n / n
-        total = 0.0
-        out_r = np.empty(n)
-        out_l = np.empty(n)
+        v_free = float(np.dot(self.w, self.r + self.l))
         dt = 1.0 / self.fs
-        k = self.k
-        for i in range(n):
-            dv, y_eff = hair_load(v_bow, self.r[i] + self.l[i], self.z[i], k, dt, self.y)
-            f, vr, _ = solve_friction(dv, f_per, y_eff, rosin, self.v_rel[i])
-            self.v_rel[i] = vr
-            self.force[i] = f
-            if k > 0.0:
-                self.z[i] = f / k
-            total += f
-            push = f * self.push_gain
-            out_r[i] = self.r[i] + push
-            out_l[i] = self.l[i] + push
+        if self.k <= 0.0:
+            dv = v_bow - v_free
+            y_eff = self.y
+        else:
+            dv = v_bow - v_free + self.z / dt
+            y_eff = self.y + 1.0 / (self.k * dt)
 
-        to_bridge = out_r[n - 1]
-        to_nut = out_l[0]
-        # сдвиг на одну точку: волны проходят пятно за N отсчётов
-        self.r[1:] = out_r[:-1]
-        self.l[:-1] = out_l[1:]
+        total, vr, _ = solve_friction(dv, force_n, y_eff, rosin, float(self.v_rel[0]))
+        self.v_rel[:] = vr
+        if self.k > 0.0:
+            self.z = total / self.k
+
+        self.force[:] = total * self.w
+        self.p_hist[0] = total * self.push_gain
+        push_smooth = float(np.dot(self.w, self.p_hist))
+
+        to_bridge = float(self.r[n - 1]) + push_smooth
+        to_nut = float(self.l[0]) + push_smooth
         return to_bridge, to_nut, total
+
+def _attach_wide_bow(wg: BowedWaveguide, spec: StringSpec, fs: float, width: float, stiffness: float) -> WideBow:
+    """Пятно на волноводе: N точек и укорочение участков, чтобы строй не уехал.
+
+    У одной точки задержки пятна нет — длины не трогаем, иначе N=1 разъедется
+    с точечным смычком на пол-отсчёта с каждой стороны.
+    """
+    c = math.sqrt(spec.tension / spec.mu)
+    n = max(1, int(round(width / c * fs))) if width > 0.0 else 1
+    wg._hair_n = n
+    wg.set_position(wg.beta)
+    patch = WideBow(n, wg.contact_admittance, fs, stiffness=stiffness)
+    patch.push_gain = wg.admittance
+    return patch
+
+
+class WideBowedString:
+    """Лента волоса на волноводной струне, без корпуса.
+
+    Нужна, чтобы кинематику Гельмгольца на той же ленте, что играет плагин,
+    мерить без компиляции мод дек (docs/DECISIONS.md #20).
+    """
+
+    def __init__(
+        self,
+        spec: StringSpec,
+        fs: float,
+        gesture,
+        bridge: BridgeTermination | None = None,
+        stiffness: float | None = None,
+    ) -> None:
+        self.fs = float(fs)
+        self.spec = spec
+        self.gesture = gesture
+        self.stiffness = HAIR_STIFFNESS if stiffness is None else float(stiffness)
+        self.wg = BowedWaveguide(spec, fs, beta=gesture.beta, bridge=bridge)
+        self.bow_patch = _attach_wide_bow(self.wg, spec, fs, gesture.width, self.stiffness)
+
+    def render(self, n_samples: int, force=None, velocity=None) -> np.ndarray:
+        g = self.gesture
+        fn = np.full(n_samples, g.force) if force is None else np.asarray(force, dtype=float)
+        if fn.ndim == 0:
+            fn = np.full(n_samples, float(fn))
+        vb = np.full(n_samples, g.velocity) if velocity is None else np.asarray(velocity, dtype=float)
+        if vb.ndim == 0:
+            vb = np.full(n_samples, float(vb))
+
+        out = np.empty(n_samples)
+        self.contact_slip = np.empty(n_samples)
+        self.contact_force = np.empty(n_samples)
+        self.contact_stick = np.empty(n_samples)
+
+        wg = self.wg
+        patch = self.bow_patch
+        for i in range(n_samples):
+            v_a = wg.a_right.read(wg.len_a)
+            v_b = wg.b_left.read(wg.len_b)
+            v_t = wg.torsion.free_velocity()[0] if wg.torsion is not None else 0.0
+            to_bridge, to_nut, total_f = patch.step(v_a, v_b + v_t, vb[i], fn[i], g.rosin)
+            self.contact_stick[i] = float(np.mean(np.abs(patch.v_rel) < 1e-12))
+            self.contact_slip[i] = float(np.mean(patch.v_rel))
+            self.contact_force[i] = total_f
+            wg.b_right.push(to_bridge - v_t)
+            wg.a_left.push(to_nut)
+            if wg.torsion is not None:
+                wg.torsion.step(total_f, wg.torsion._t_a, wg.torsion._t_b)
+            v_in = wg.b_right.read(wg.len_b)
+            v_out = wg.bridge.reflect(v_in, wg.z_string)
+            wg.b_left.push(v_out)
+            wg.a_right.push(-wg.loss(wg.a_left.read(wg.len_a)))
+            out[i] = wg.z_string * (v_in - v_out)
+        return out
 
 
 class WideBowedInstrument:
@@ -586,19 +672,9 @@ class WideBowedInstrument:
         self.gesture = gesture
         self.body = ModalBodyTermination(body_modes, fs)
 
-        c = math.sqrt(spec.tension / spec.mu)
-        self.n_points = max(1, int(round(gesture.width / c * fs)))
-
         self.wg = BowedWaveguide(spec, fs, beta=gesture.beta, bridge=self.body)
-        # Пятно занимает N отсчётов пути в каждую сторону — вычитаем из участков.
-        shrink = self.n_points
-        self.wg.len_a = max(self.wg.len_a - shrink / 2.0, 4.0)
-        self.wg.len_b = max(self.wg.len_b - shrink / 2.0, 4.0)
-
-        # Пятно решает трение по ПОЛНОЙ проводимости, а в поперечную петлю
-        # отдаёт только её долю — кручение живёт в своей линии.
-        self.bow_patch = WideBow(self.n_points, self.wg.contact_admittance, fs)
-        self.bow_patch.push_gain = self.wg.admittance
+        self.bow_patch = _attach_wide_bow(self.wg, spec, fs, gesture.width, HAIR_STIFFNESS)
+        self.n_points = self.bow_patch.n
 
         from .body import Radiation
 

@@ -1,6 +1,25 @@
 target/
 __pycache__/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 renders/
 dist/
 *.f64
+scratch/
+work/
+contrabas Project/
+*.als
+Backup/
+
+# Accidental double-suffix images from path stem bugs
+*.orch.orchimg
+
+# Референсные записи (lab/refs/*/): чужие файлы, не коммитятся.
+# В git: REFS.lock.json, README.md, verify_refs.py (и служебные verify.*).
+lab/refs/**/*.wav
+lab/refs/**/*.flac
+lab/refs/**/*.aiff
+lab/refs/**/*.aif
+lab/refs/**/*.mp3
+lab/refs/**/*.ogg

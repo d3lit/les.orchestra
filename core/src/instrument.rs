@@ -54,6 +54,7 @@ pub struct Instrument {
     /// Суммарная сила на подставке за последний отсчёт — для измерений.
     last_force: f64,
     fs: f64,
+    string_stiffness: Vec<f64>,
 }
 
 impl Instrument {
@@ -112,6 +113,7 @@ impl Instrument {
             rosin,
             last_force: 0.0,
             fs,
+            string_stiffness: img.strings.iter().map(|s| s.tension / s.length).collect(),
         })
     }
 
@@ -121,6 +123,24 @@ impl Instrument {
 
     pub fn fs(&self) -> f64 {
         self.fs
+    }
+
+    /// Pull and release at beta from the bridge. Strength corresponds to
+    /// up to 3 mm nominal open-string deflection. Finger contact is a point
+    /// approximation with a 1 ms release, not a full flesh/contact model.
+    pub fn pluck(&mut self, index: usize, beta: f64, strength: f64) {
+        if !beta.is_finite() || !strength.is_finite() { return; }
+        if let Some(s) = self.strings.get_mut(index) {
+            let beta = beta.clamp(0.05, 0.4);
+            s.set_position(beta);
+            let force = self.string_stiffness[index] * 0.003 * strength.clamp(0.0, 1.0)
+                / (beta * (1.0 - beta));
+            s.pluck(force);
+        }
+    }
+
+    pub fn cancel_pluck(&mut self, index: usize) {
+        if let Some(s) = self.strings.get_mut(index) { s.cancel_pluck(); }
     }
 
     /// Мгновенная проводимость корпуса в точке опоры струн.
@@ -225,6 +245,22 @@ mod tests {
     use super::*;
     use crate::compile::design_loop_loss;
     use crate::image::{BodyImage, StringImage};
+
+    #[test]
+    fn pluck_excites_shared_body_without_bow_and_decays() {
+        let mut inst = Instrument::from_image(&image(), Rosin::default()).unwrap();
+        inst.pluck(0, 0.20, 0.7);
+        let mut early = 0.0;
+        let mut late = 0.0;
+        for n in 0..144000 {
+            let y = inst.tick(&[StringGesture::default(); 2]);
+            assert!(y.is_finite());
+            if (4800..24000).contains(&n) { early += y*y; }
+            if n >= 124800 { late += y*y; }
+        }
+        assert!(early > 1e-8, "pluck did not reach the body");
+        assert!(late < early * 0.8, "pluck is sustained rather than decaying: {early} {late}");
+    }
 
     fn image() -> InstrumentImage {
         let fs = 48000.0;

@@ -1,0 +1,23 @@
+les.orchestra reference WAV verification (orch-refs/1)
+generated: 2026-11-10T11:25:09+01:00
+root: C:\PROJECTS\les.media\les.orchestra\lab\refs
+
+file                             dur_s   fs   ch   bits peak_dB  rms_dB  clip%  f0_meas   f0_tgt   dev%  f0_hps status
+----------------------------------------------------------------------------------------------------------------------
+cello/open_C2_arco.wav           2.299 44100    1     16  -13.07  -24.71  0.000    65.14    65.41  -0.41  130.34 PASS
+cello/open_G2_arco.wav           2.664 44100    1     16  -11.64  -24.63  0.000    97.92    98.00  -0.08   97.86 PASS
+cello/open_D3_arco.wav           2.455 44100    1     16  -14.80  -26.23  0.000   146.72   146.83  -0.08  146.85 PASS
+cello/open_A3_arco.wav           2.508 44100    1     16  -19.56  -31.21  0.000   219.79   220.00  -0.10  219.99 PASS
+cello/phrase_detache.wav         2.190 44100    1     16   -9.13  -25.75  0.000   146.06        -      -  146.48 PASS
+contrabass/open_E1_arco.wav      2.654 44100    1     16  -13.36  -21.65  0.000    41.52    41.20  +0.77   41.60 PASS
+contrabass/open_A1_arco.wav      2.550 44100    1     16   -9.14  -17.71  0.000    55.39    55.00  +0.72   55.32 PASS
+contrabass/open_G2_arco.wav      2.550 44100    1     16   -7.49  -15.42  0.000    98.56    98.00  +0.57   98.41 PASS
+contrabass/phrase_detache.wav    2.120 44100    1     16   -6.78  -15.05  0.000    56.00        -      -   55.43 PASS
+----------------------------------------------------------------------------------------------------------------------
+RESULT: ALL PASS  (9/9 files pass, 1939926 bytes, 1.85 MB)
+
+notes: open strings checked against target f0 +/-2%%; phrases are checked for
+format/duration/level only (a phrase has several notes by definition).
+f0 method: normalized autocorrelation on the steady 0.30-1.50 s window,
+lag search bounded to 30..300 Hz (open-string range); f0_hps is an
+independent harmonic-product-spectrum cross-check (octave-prone by design).

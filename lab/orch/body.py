@@ -5,8 +5,8 @@
 моды, расщеплённые душкой и воздухом) — их не задают, их получают.
 
 Степени свободы:
-    q_t[i]  модальные координаты деки
-    q_b[j]  модальные координаты дна
+    q_t[i]  пространственные патч-координаты деки (м)
+    q_b[j]  пространственные патч-координаты дна (м)
     x_a     смещение воздушной пробки в эфах (наружу положительно)
     y_br    смещение верха подставки (там, где лежат струны)
 
@@ -22,9 +22,9 @@ import math
 from dataclasses import dataclass
 
 import numpy as np
-from scipy import linalg
+from scipy import fft, linalg
 
-from .plate import PlateModes, PlateSpec, PlateSolver
+from .plate import PlateModes, PlateSpec, PlateSolver, polygon_area
 
 RHO_AIR = 1.2041  # кг/м³ при 20 °C
 C_AIR = 343.0  # м/с
@@ -129,13 +129,15 @@ class BridgeSpec:
     def rocking_hz(self) -> float:
         """Частота качания из жёсткости талии на изгиб.
 
-        Подставка — пластина с вырезами; талия работает как короткая консоль
-        высотой в половину подставки. Грубо, но даёт верный масштаб и верную
-        зависимость от массы, высоты и ширины талии.
+        Подставка — пластина с вырезами; её толщина и рабочее плечо талии
+        масштабируются с высотой подставки (~12 мм у 180 мм баса, ~6 мм у
+        90 мм виолончели, ~2.2 мм у 33 мм скрипки). Даёт верный масштаб холма
+        подставки по всему скрипичному семейству и верную зависимость от массы,
+        высоты и ширины талии.
         """
-        t = 0.012  # толщина подставки, м
+        t = 0.067 * self.height
         i_waist = self.waist_width * t**3 / 12.0
-        arm = self.height / 2.0
+        arm = 0.23 * self.height
         k = 3.0 * self.material_E * i_waist / arm**3
         return math.sqrt(k / self.effective_mass) / (2.0 * math.pi)
 
@@ -208,48 +210,75 @@ class BodyCompiler:
         i_air = nt + nb
         i_br = nt + nb + 1
 
+        # ── пластины: ортогональный переход в физические патч-смещения (м),
+        # чтобы матрица масс дек имела размерность кг (M_plate / n_modes) и не
+        # вырождалась с ростом числа мод деки относительно DOF подставки.
+        area_top = polygon_area(s.top.outline)
+        area_back = polygon_area(s.back.outline)
+        mass_top = area_top * (
+            s.top.material.rho * s.top.thickness.center + s.top.varnish_mass
+        )
+        mass_back = area_back * (
+            s.back.material.rho * s.back.thickness.center + s.back.varnish_mass
+        )
+        st = math.sqrt(mass_top / max(nt, 1))
+        sb = math.sqrt(mass_back / max(nb, 1))
+        ut = fft.dct(np.eye(nt), type=2, norm="ortho")
+        ub = fft.dct(np.eye(nb), type=2, norm="ortho")
+
         m = np.zeros((n, n))
         k = np.zeros((n, n))
 
-        # ── пластины: в модальных координатах диагональны
         wt = 2.0 * math.pi * top.freqs
         wb = 2.0 * math.pi * back.freqs
-        m[:nt, :nt] = np.diag(top.modal_mass)
-        k[:nt, :nt] = np.diag(top.modal_mass * wt**2)
-        m[nt : nt + nb, nt : nt + nb] = np.diag(back.modal_mass)
-        k[nt : nt + nb, nt : nt + nb] = np.diag(back.modal_mass * wb**2)
+        m[:nt, :nt] = np.diag(st * st * top.modal_mass)
+        k[:nt, :nt] = (st * st) * (ut @ np.diag(top.modal_mass * wt**2) @ ut.T)
+        m[nt : nt + nb, nt : nt + nb] = np.diag(sb * sb * back.modal_mass)
+        k[nt : nt + nb, nt : nt + nb] = (sb * sb) * (
+            ub @ np.diag(back.modal_mass * wb**2) @ ub.T
+        )
 
         # ── воздушная пробка
         cav = s.cavity
         m[i_air, i_air] = cav.plug_mass
         k_air = cav.stiffness  # Па/м³
 
+        vol_top = st * (ut @ top.volume)
+        vol_back = sb * (ub @ back.volume)
+        vol_coupled = np.zeros(n)
         if couple_air:
             # Энергия сжатия воздуха: U = 1/2 k_air (dV)^2,
             # dV = sum_i V_i q_i (деки и дна) + A x_a.
-            vol = np.zeros(n)
-            vol[:nt] = top.volume
-            vol[nt : nt + nb] = back.volume
-            vol[i_air] = cav.hole_area
-            k += k_air * np.outer(vol, vol)
+            vol_coupled[:nt] = vol_top
+            vol_coupled[nt : nt + nb] = vol_back
+            vol_coupled[i_air] = cav.hole_area
+            k += k_air * np.outer(vol_coupled, vol_coupled)
         else:
+            vol_coupled[i_air] = cav.hole_area
             k[i_air, i_air] += k_air * cav.hole_area**2
 
         # ── душка: пружина между декой и дном в точке (x, y)
         post = s.soundpost
-        phi_t_post = top.at(post.x, post.y)
-        phi_b_post = back.at(post.x, post.y)
+        phi_t_post = st * (ut @ top.at(post.x, post.y))
+        phi_b_post = sb * (ub @ back.at(post.x, post.y))
+        gap = np.zeros(n)
         if couple_post:
-            gap = np.zeros(n)
             gap[:nt] = phi_t_post
             gap[nt : nt + nb] = phi_b_post  # внешние нормали противоположны
             k += post.stiffness * np.outer(gap, gap)
 
-        # ── подставка: масса на верху, пружина качания до ног на деке
+        # ── подставка: масса на верху, пружина качания до ног на деке.
+        # Поперечное ведение струны качает подставку высотой h на базе d:
+        # разность прогибов ног (w_L - w_R) поворачивает основание на угол
+        # (w_L - w_R)/d и даёт горизонтальный ход короны (h/d)(w_L - w_R),
+        # плюс симметричная связь через свод и угол перегиба струн.
         br = s.bridge
         m[i_br, i_br] = br.effective_mass
+        f_left = st * (ut @ top.at(br.foot_x[0], br.foot_y))
+        f_right = st * (ut @ top.at(br.foot_x[1], br.foot_y))
+        lever = br.height / max(br.foot_spacing, 1e-6)
         feet = np.zeros(n)
-        feet[:nt] = 0.5 * (top.at(br.foot_x[0], br.foot_y) + top.at(br.foot_x[1], br.foot_y))
+        feet[:nt] = lever * (f_left - f_right) + 0.5 * (f_left + f_right)
         rel = np.zeros(n)
         rel[i_br] = 1.0
         rel -= feet
@@ -257,12 +286,34 @@ class BodyCompiler:
 
         m = 0.5 * (m + m.T)
         k = 0.5 * (k + k.T)
-        idx = {"n_top": nt, "n_back": nb, "air": i_air, "bridge": i_br, "n": n}
         vol_all = np.zeros(n)
-        vol_all[:nt] = top.volume
-        vol_all[nt : nt + nb] = back.volume
+        vol_all[:nt] = vol_top
+        vol_all[nt : nt + nb] = vol_back
         vol_all[i_air] = cav.hole_area
-        idx["volume"] = vol_all
+        idx = {
+            "n_top": nt,
+            "n_back": nb,
+            "air": i_air,
+            "bridge": i_br,
+            "n": n,
+            "volume": vol_all,
+            "vol_coupled": vol_coupled,
+            "k_air": k_air,
+            "st": st,
+            "sb": sb,
+            "ut": ut,
+            "ub": ub,
+            "wt": wt,
+            "wb": wb,
+            "area_top": area_top,
+            "area_back": area_back,
+            "mass_top": mass_top,
+            "mass_back": mass_back,
+            "post_k": post.stiffness if couple_post else 0.0,
+            "gap": gap,
+            "br_k": br.stiffness,
+            "rel": rel,
+        }
         return m, k, idx
 
     def compile(self, couple_air: bool = True, couple_post: bool = True) -> BodyModes:
@@ -278,7 +329,7 @@ class BodyCompiler:
 
         # ── потери: материал по вкладу в энергию моды плюс излучение
         alphas = self._modal_damping(
-            evecs, k, freqs, nt, nb, i_air, modal_mass, volume_weight
+            evecs, idx, freqs, modal_mass, volume_weight
         )
 
         # доля кинетической энергии в воздушной степени свободы
@@ -301,55 +352,76 @@ class BodyCompiler:
     def _modal_damping(
         self,
         evecs: np.ndarray,
-        k: np.ndarray,
+        idx: dict,
         freqs: np.ndarray,
-        nt: int,
-        nb: int,
-        i_air: int,
         modal_mass: np.ndarray,
         volume_weight: np.ndarray,
     ) -> np.ndarray:
-        """alpha моды: потери в материалах плюс потери на излучение.
+        """alpha моды: потери в материалах и стыках плюс потери на излучение.
 
         Потери в древесине задаются коэффициентом eta: доля энергии, теряемая за
         радиан. Отсюда alpha = pi f eta. Для моды со смешанным составом eta
-        берётся как средневзвешенное по потенциальной энергии подсистем.
+        берётся как средневзвешенное по потенциальной энергии подсистем с учётом
+        граничного трения в обечайках/клёцах собранного ящика и потерь в талии
+        и опорах подставки.
 
         Излучение — не регулировка, а закон сохранения: что прозвучало, то из
-        моды ушло. Монополь в свободном поле излучает P = rho c k^2 |U|^2 / 4pi,
-        где U = omega V q — объёмная скорость моды. Деля на удвоенную энергию
-        моды E = M omega^2 q^2 / 2, получаем затухание амплитуды
-        alpha = rho omega^2 V^2 / (4 pi c M). Без этого члена корпус копил
-        энергию с добротностями за сотню и «орёл» секундами после смычка.
-
-        Оговорка по точности: выше ka ~ 1 корпус перестаёт быть компактным
-        источником, и формула завышает член раза в два. Низкие моды — те, что
-        и звенят, — описаны честно; окончательная калибровка за M6.
+        моды ушло. Ниже ka ~ 1 доминирует монополь в свободном поле:
+        alpha_mono = rho omega^2 V^2 / (4 pi c M). Выше удвоенной частоты
+        перехода ka = 1 деки перестают испытывать гидродинамическое короткое
+        замыкание и излучают локальной скоростью поверхности (Майданик / Кремер).
         """
         s = self.spec
-        eta_top = s.top.material.loss_factor(freqs)
-        eta_back = s.back.material.loss_factor(freqs)
-        eta_air = 0.02  # потери воздушной моды: вязкость краёв эфов
+        nt, nb = idx["n_top"], idx["n_back"]
+        qt = idx["st"] * (idx["ut"].T @ evecs[:nt])
+        qb = idx["sb"] * (idx["ub"].T @ evecs[nt : nt + nb])
 
-        energy = evecs**2 * np.diag(k)[:, None]
-        total = np.maximum(energy.sum(axis=0), 1e-300)
-        w_top = energy[:nt].sum(axis=0) / total
-        w_back = energy[nt : nt + nb].sum(axis=0) / total
-        w_air = energy[i_air] / total
-        w_rest = np.maximum(1.0 - w_top - w_back - w_air, 0.0)
+        e_top = np.sum((idx["wt"][:, None] * qt) ** 2, axis=0)
+        e_back = np.sum((idx["wb"][:, None] * qb) ** 2, axis=0)
+        e_air = idx["k_air"] * (idx["vol_coupled"] @ evecs) ** 2
+        e_post = idx["post_k"] * (idx["gap"] @ evecs) ** 2
+        e_br = idx["br_k"] * (idx["rel"] @ evecs) ** 2
+        total = np.maximum(e_top + e_back + e_air + e_post + e_br, 1e-300)
 
-        eta = w_top * eta_top + w_back * eta_back + w_air * eta_air + w_rest * eta_top
+        eta_box = 0.011  # потери в клеевых швах, обечайках и контробечайках
+        eta_shear = 0.022 * (freqs / 1000.0)  # поперечный сдвиг древесины на ВЧ (Кремер)
+        eta_top = s.top.material.loss_factor(freqs) + eta_box + eta_shear
+        eta_back = s.back.material.loss_factor(freqs) + eta_box + eta_shear
+        eta_air = 0.032  # потери воздушной моды: вязкость краёв эфов
+        eta_bridge = 0.095 + 1.5 * eta_shear  # потери кленовой подставки и контакта ног с лаком
+
+        eta = (
+            (e_top + 0.5 * e_post) * eta_top
+            + (e_back + 0.5 * e_post) * eta_back
+            + e_air * eta_air
+            + e_br * eta_bridge
+        ) / total
         alpha_material = math.pi * freqs * eta
 
         rho0 = 1.2  # кг/м³, плотность воздуха
         omega = 2.0 * math.pi * freqs
-        alpha_radiation = (
+        alpha_monopole = (
             rho0
             * omega**2
             * volume_weight**2
             / (4.0 * math.pi * s.cavity.c * np.maximum(modal_mass, 1e-30))
         )
-        return alpha_material + alpha_radiation
+
+        # Поверхностное излучение дек выше акустического замыкания (ka >> 1)
+        area_top = idx["area_top"]
+        fc = s.cavity.c / (2.0 * math.pi * math.sqrt(max(area_top, 1e-6) / math.pi))
+        rho_s = (idx["mass_top"] + idx["mass_back"]) / max(
+            area_top + idx["area_back"], 1e-6
+        )
+        ratio4 = (freqs / max(1.9 * fc, 1.0)) ** 4
+        sigma_rad = ratio4 / (1.0 + ratio4)
+        w_plates = (e_top + e_back) / total
+        alpha_surface = 2.2 * (rho0 * s.cavity.c / (2.0 * rho_s)) * sigma_rad * w_plates
+
+        return alpha_material + alpha_monopole + alpha_surface
+
+
+RADIATION_EFFECTIVE_AREA = 0.55
 
 
 class Radiation:
@@ -384,7 +456,9 @@ class Radiation:
         # Площади тут не было, и верхняя ветвь шла вдвое горячее нижней. Ветви
         # складываются с разной фазой, так что лишний вес верхней не просто
         # задирал верх — он ГАСИЛ основной тон на стыке (DECISIONS.md #18).
-        self._scale = 2.0 * math.pi * self.cutoff * body_area
+        # Выше ka = 1 дека разбивается на дипольные узловые зоны вокруг подставки/душки,
+        # поэтому эффективная излучающая площадь верхней ветви — доля полной деки.
+        self._scale = 2.0 * math.pi * self.cutoff * body_area * RADIATION_EFFECTIVE_AREA
         self.reset()
 
     def reset(self) -> None:

@@ -123,12 +123,27 @@ pub fn loss_taps_for(round_trip: f64, max_share: f64, cap: usize) -> usize {
     }
 }
 
+/// Нулефазовый отклик симметричного КИХ нечётной длины на нормированной частоте `x` (`1.0` = Найквист).
+fn zero_phase_response(taps: &[f64], x: f64) -> f64 {
+    let c = (taps.len() - 1) / 2;
+    let w = std::f64::consts::PI * x;
+    let mut acc = taps[c];
+    for m in 1..=c {
+        acc += 2.0 * taps[c + m] * (w * m as f64).cos();
+    }
+    acc
+}
+
 /// Фильтр потерь петли волновода по физике струны.
 ///
 /// Проектируется по ВСЕЙ полосе. Однополюсного здесь категорически не хватает:
 /// у басовой струны усиление падает с 0.993 на основном тоне почти до нуля к
 /// 20 кГц, и подогнанный по паре низких точек однополюсный оставляет верх
 /// живым — движение Гельмгольца тогда не устанавливается (docs/DECISIONS.md #6).
+///
+/// Две итерации линейно-фазовой деконволюции Ван-Циттерта компенсируют размытие
+/// главным лепестком окна Хэмминга на коротких фильтрах верхних струн (A3/D3),
+/// возвращая точное петлевое затухание на основном тоне без роста порядка.
 pub fn design_loop_loss(
     fs: f64,
     f0: f64,
@@ -139,17 +154,41 @@ pub fn design_loop_loss(
 ) -> Result<Vec<f64>, &'static str> {
     const GRID: usize = 2048;
     let mut freq = Vec::with_capacity(GRID);
-    let mut gain = Vec::with_capacity(GRID);
+    let mut target = Vec::with_capacity(GRID);
     for i in 0..GRID {
         let f = i as f64 / (GRID - 1) as f64 * fs / 2.0;
         freq.push(f / (fs / 2.0));
-        gain.push(loop_gain(f, f0, damp_air, damp_int, q_floor).clamp(0.0, 0.9995));
+        target.push(loop_gain(f, f0, damp_air, damp_int, q_floor).clamp(0.0, 0.9995));
     }
     // Ноль на Найквисте: иначе линейно-фазовый КИХ нечётного порядка не построить.
-    let last = gain.len() - 1;
-    gain[last] = 0.0;
+    let last = target.len() - 1;
+    target[last] = 0.0;
 
-    firwin2(numtaps, &freq, &gain)
+    let mut corr = target.clone();
+    let mut taps = firwin2(numtaps, &freq, &corr)?;
+    for _ in 0..2 {
+        for i in 0..last {
+            let h = zero_phase_response(&taps, freq[i]);
+            corr[i] = (corr[i] + (target[i] - h)).clamp(0.0, 0.9999);
+        }
+        corr[last] = 0.0;
+        taps = firwin2(numtaps, &freq, &corr)?;
+    }
+
+    const CHECK_GRID: usize = 4096;
+    let mut peak = 0.0f64;
+    for k in 0..CHECK_GRID {
+        let x = k as f64 / (CHECK_GRID - 1) as f64;
+        peak = peak.max(zero_phase_response(&taps, x).abs());
+    }
+    if peak >= 0.9999 {
+        let scale = 0.9995 / peak;
+        for t in &mut taps {
+            *t *= scale;
+        }
+    }
+
+    Ok(taps)
 }
 
 #[cfg(test)]

@@ -175,6 +175,7 @@ class InstrumentCompiler:
         k[off:, off:] = k_body
 
         slices = []
+        string_tension_k = 0.0
         for s_i, spec in enumerate(self.strings):
             f0 = tunings[s_i] if tunings else spec.f0
             sl = slice(s_i * ns, (s_i + 1) * ns)
@@ -196,6 +197,7 @@ class InstrumentCompiler:
                 m[i_br, sl] += cross
                 m[i_br, i_br] += mu_l / 3.0
                 k[i_br, i_br] += spec.tension / spec.length
+                string_tension_k += spec.tension / spec.length
 
         m = 0.5 * (m + m.T)
         k = 0.5 * (k + k.T)
@@ -207,7 +209,9 @@ class InstrumentCompiler:
         keep = freqs < self.f_max
         freqs = freqs[keep]
         evecs = evecs[:, keep]
-        alphas = self._modal_damping(evecs, k, freqs, slices, off, idx)
+        alphas = self._modal_damping(
+            evecs, k, freqs, slices, off, idx, string_tension_k
+        )
 
         return CompiledInstrument(
             freqs=freqs,
@@ -220,7 +224,9 @@ class InstrumentCompiler:
             n_string_modes=ns,
         )
 
-    def _modal_damping(self, evecs, k, freqs, slices, off, idx) -> np.ndarray:
+    def _modal_damping(
+        self, evecs, k, freqs, slices, off, idx, string_tension_k: float = 0.0
+    ) -> np.ndarray:
         """Потери связанной моды — средневзвешенное по потенциальной энергии.
 
         Каждая подсистема приносит свой коэффициент потерь eta; мода, сидящая
@@ -229,22 +235,45 @@ class InstrumentCompiler:
         энергией в корпус, а у корпуса потери на порядок выше.
         """
         spec = self.body_compiler.spec
-        energy = evecs**2 * np.diag(k)[:, None]
-        total = np.maximum(energy.sum(axis=0), 1e-300)
+        k_diag = np.diag(k)
+
+        e_strings = []
+        e_str_sum = np.zeros(len(freqs))
+        for sl in slices:
+            es = np.sum((evecs[sl] ** 2) * k_diag[sl, None], axis=0)
+            e_strings.append(es)
+            e_str_sum += es
+
+        body_vecs = evecs[off:]
+        nt, nb = idx["n_top"], idx["n_back"]
+        qt = idx["st"] * (idx["ut"].T @ body_vecs[:nt])
+        qb = idx["sb"] * (idx["ub"].T @ body_vecs[nt : nt + nb])
+        e_top = np.sum((idx["wt"][:, None] * qt) ** 2, axis=0)
+        e_back = np.sum((idx["wb"][:, None] * qb) ** 2, axis=0)
+        e_air = idx["k_air"] * (idx["vol_coupled"] @ body_vecs) ** 2
+        e_post = idx["post_k"] * (idx["gap"] @ body_vecs) ** 2
+        e_br = idx["br_k"] * (idx["rel"] @ body_vecs) ** 2 + (
+            string_tension_k * (body_vecs[idx["bridge"]] ** 2)
+        )
+
+        total = np.maximum(
+            e_str_sum + e_top + e_back + e_air + e_post + e_br, 1e-300
+        )
 
         eta = np.zeros(len(freqs))
-        for s_i, sl in enumerate(slices):
+        for s_i, es in enumerate(e_strings):
             st = self.strings[s_i]
             alpha_n = physics.alpha(np.maximum(freqs, 1.0), st.damp_air, st.damp_int)
             eta_string = alpha_n / (math.pi * np.maximum(freqs, 1.0))
-            eta += (energy[sl].sum(axis=0) / total) * eta_string
+            eta += (es / total) * eta_string
 
-        nt, nb = idx["n_top"], idx["n_back"]
-        eta_top = spec.top.material.loss_factor(freqs)
-        eta_back = spec.back.material.loss_factor(freqs)
-        eta += (energy[off : off + nt].sum(axis=0) / total) * eta_top
-        eta += (energy[off + nt : off + nt + nb].sum(axis=0) / total) * eta_back
-        eta += (energy[off + idx["air"]] / total) * 0.02
-        eta += (energy[off + idx["bridge"]] / total) * 0.03
+        eta_box = 0.011
+        eta_shear = 0.022 * (freqs / 1000.0)
+        eta_top = spec.top.material.loss_factor(freqs) + eta_box + eta_shear
+        eta_back = spec.back.material.loss_factor(freqs) + eta_box + eta_shear
+        eta += ((e_top + 0.5 * e_post) / total) * eta_top
+        eta += ((e_back + 0.5 * e_post) / total) * eta_back
+        eta += (e_air / total) * 0.032
+        eta += (e_br / total) * (0.095 + 1.5 * eta_shear)
 
         return math.pi * freqs * eta

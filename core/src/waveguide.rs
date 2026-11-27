@@ -59,7 +59,8 @@ impl DelayLine {
         h0 * at(base) + h1 * at(base + 1) + h2 * at(base + 2) + h3 * at(base + 3)
     }
 
-    pub fn reset(&mut self) {
+    pub 
+    fn reset(&mut self) {
         self.buf.iter_mut().for_each(|v| *v = 0.0);
     }
 }
@@ -214,41 +215,62 @@ pub fn hair_points(width_m: f64, wave_speed: f64, fs: f64) -> usize {
     }
 }
 
-/// Цепочка контактов внутри пятна смычка.
+/// Взаимное (пассивное) распределённое пятно смычка конечной ширины.
 ///
-/// Между соседними точками — задержка в один отсчёт. У каждой свой прижим
-/// `F/N` и свой решатель трения; в струну уходит сумма. Угол Гельмгольца,
-/// проходя под лентой, размазывается — это и режет вторичные срывы
-/// (docs/DECISIONS.md #18).
+/// Пятно занимает `N = w/c·fs` отсчётов бегущей волны с колоколообразным
+/// профилем давления волоса `w_i ~ sin(pi(i+1)/(N+1))`, `sum w_i = 1`.
+/// Скорость струны под пятном считывается сопряжённым оператором `J^T v`,
+/// единый решатель Штрибека с релаксацией сдвига пучка волоса считает полную
+/// силу трения `F`, а впрыск `J F` распределяет её по тем же весам `w_i`.
+/// Сопряжённость чтения и впрыска гарантирует строгую пассивность и исключает
+/// каскадный микросрыв крайних волосков на приходе крутой ступеньки от подставки.
 struct WideBow {
     y: f64,
     push_gain: f64,
     k: f64,
     dt: f64,
+    w: Vec<f64>,
     r: Vec<f64>,
     l: Vec<f64>,
+    p_hist: Vec<f64>,
     v_rel: Vec<f64>,
     force: Vec<f64>,
-    out_r: Vec<f64>,
-    out_l: Vec<f64>,
-    z: Vec<f64>,
+    z: f64,
 }
 
 impl WideBow {
+    fn contact(&self, total_force: f64) -> friction::Contact {
+        let v_rel = self.v_rel.iter().sum::<f64>() / self.v_rel.len() as f64;
+        friction::Contact {
+            force: total_force,
+            v_rel,
+            sticking: v_rel.abs() < 1e-12,
+        }
+    }
     fn new(n: usize, y: f64, push_gain: f64, k: f64, dt: f64) -> Self {
         let n = n.max(1);
+        let mut w = Vec::with_capacity(n);
+        let mut w_sum = 0.0;
+        for i in 0..n {
+            let wi = (std::f64::consts::PI * (i + 1) as f64 / (n + 1) as f64).sin();
+            w.push(wi);
+            w_sum += wi;
+        }
+        for wi in &mut w {
+            *wi /= w_sum;
+        }
         Self {
             y,
             push_gain,
             k,
             dt,
+            w,
             r: vec![0.0; n],
             l: vec![0.0; n],
+            p_hist: vec![0.0; n],
             v_rel: vec![0.0; n],
             force: vec![0.0; n],
-            out_r: vec![0.0; n],
-            out_l: vec![0.0; n],
-            z: vec![0.0; n],
+            z: 0.0,
         }
     }
 
@@ -259,9 +281,10 @@ impl WideBow {
     fn reset(&mut self) {
         self.r.fill(0.0);
         self.l.fill(0.0);
+        self.p_hist.fill(0.0);
         self.v_rel.fill(0.0);
         self.force.fill(0.0);
-        self.z.fill(0.0);
+        self.z = 0.0;
     }
 
     fn step(
@@ -273,46 +296,46 @@ impl WideBow {
         rosin: &Rosin,
     ) -> (f64, f64, f64) {
         let n = self.r.len();
+        if n > 1 {
+            self.r.copy_within(..n - 1, 1);
+            self.l.copy_within(1.., 0);
+            self.p_hist.copy_within(..n - 1, 1);
+        }
         self.r[0] = v_from_nut;
         self.l[n - 1] = v_from_bridge;
-        let f_per = force_n / n as f64;
-        let mut total = 0.0;
-        for i in 0..n {
-            let (dv, y_eff) = hair_load(
-                v_bow,
-                self.r[i] + self.l[i],
-                self.z[i],
-                self.k,
-                self.dt,
-                self.y,
-            );
-            let c = friction::solve(dv, f_per, y_eff, rosin, self.v_rel[i]);
-            self.v_rel[i] = c.v_rel;
-            self.force[i] = c.force;
-            if self.k > 0.0 {
-                self.z[i] = c.force / self.k;
-            }
-            total += c.force;
-            let push = c.force * self.push_gain;
-            self.out_r[i] = self.r[i] + push;
-            self.out_l[i] = self.l[i] + push;
-        }
-        let to_bridge = self.out_r[n - 1];
-        let to_nut = self.out_l[0];
-        self.r[1..].copy_from_slice(&self.out_r[..n - 1]);
-        self.l[..n - 1].copy_from_slice(&self.out_l[1..]);
-        (to_bridge, to_nut, total)
-    }
 
-    fn contact(&self, total: f64) -> friction::Contact {
-        let n = self.v_rel.len() as f64;
-        let mean_v = self.v_rel.iter().sum::<f64>() / n;
-        let stick_frac = self.v_rel.iter().filter(|v| v.abs() < 1e-12).count() as f64 / n;
-        friction::Contact {
-            force: total,
-            v_rel: mean_v,
-            sticking: stick_frac > 0.5,
+        let mut v_free = 0.0;
+        for i in 0..n {
+            v_free += self.w[i] * (self.r[i] + self.l[i]);
         }
+
+        let (dv, y_eff) = if self.k <= 0.0 {
+            (v_bow - v_free, self.y)
+        } else {
+            (
+                v_bow - v_free + self.z / self.dt,
+                self.y + 1.0 / (self.k * self.dt),
+            )
+        };
+
+        let c = friction::solve(dv, force_n, y_eff, rosin, self.v_rel[0]);
+        self.v_rel.fill(c.v_rel);
+        if self.k > 0.0 {
+            self.z = c.force / self.k;
+        }
+
+        for i in 0..n {
+            self.force[i] = c.force * self.w[i];
+        }
+        self.p_hist[0] = c.force * self.push_gain;
+        let mut push_smooth = 0.0;
+        for i in 0..n {
+            push_smooth += self.w[i] * self.p_hist[i];
+        }
+
+        let to_bridge = self.r[n - 1] + push_smooth;
+        let to_nut = self.l[0] + push_smooth;
+        (to_bridge, to_nut, c.force)
     }
 }
 
@@ -369,6 +392,11 @@ pub struct BowedWaveguide {
     hair_z: f64,
     /// Глушилка у гайки: доля поглощения за оборот, 0 — струна свободна.
     damper: f64,
+    /// Finger loading force, applied at the contact port before release.
+    pluck_force: f64,
+    pluck_age: usize,
+    pluck_load: usize,
+    pluck_release: usize,
 }
 
 impl BowedWaveguide {
@@ -388,8 +416,8 @@ impl BowedWaveguide {
         // укороченную полупетлю нельзя: эффективная позиция смычка тогда
         // становится beta*(1 − задержка/период), а с ней уезжает и длительность
         // фазы скольжения, то есть доля прилипания.
-        let len_b = (beta * round_trip / 2.0).max(4.0);
-        let len_a = ((round_trip - loss.delay) / 2.0 - len_b).max(4.0);
+        let len_b = (beta * round_trip / 2.0).max(2.0);
+        let len_a = ((round_trip - loss.delay) / 2.0 - len_b).max(2.0);
 
         let admittance = 1.0 / (2.0 * z_string);
         let contact_admittance = admittance + torsion.as_ref().map_or(0.0, |t| t.admittance);
@@ -418,6 +446,10 @@ impl BowedWaveguide {
             hair_k: HAIR_STIFFNESS,
             hair_z: 0.0,
             damper: 0.0,
+            pluck_force: 0.0,
+            pluck_age: 0,
+            pluck_load: 1,
+            pluck_release: 1,
         })
     }
 
@@ -455,6 +487,34 @@ impl BowedWaveguide {
         self.beta
     }
 
+    /// Finite finger pull followed by release, in newtons. The force enters
+    /// both travelling waves, so radiation and sympathetic coupling remain
+    /// the same as for arco. Loading lasts two periods; no sample is replayed.
+    pub fn pluck(&mut self, force: f64) {
+        self.pluck_force = if force.is_finite() { force.clamp(0.0, 12.0) } else { 0.0 };
+        self.pluck_age = 0;
+        self.pluck_load = (2.0 * self.round_trip).round().max(1.0) as usize;
+        self.pluck_release = (0.001 * self.fs).round().max(1.0) as usize;
+    }
+
+    pub fn cancel_pluck(&mut self) { self.pluck_force = 0.0; }
+
+    fn finger_force(&mut self) -> f64 {
+        if self.pluck_force == 0.0 { return 0.0; }
+        let age = self.pluck_age;
+        self.pluck_age += 1;
+        if age < self.pluck_load {
+            let t = (2.0 * age as f64 / self.pluck_load as f64).min(1.0);
+            self.pluck_force * 0.5 * (1.0 - (std::f64::consts::PI * t).cos())
+        } else if age < self.pluck_load + self.pluck_release {
+            let t = (age - self.pluck_load) as f64 / self.pluck_release as f64;
+            self.pluck_force * 0.5 * (1.0 + (std::f64::consts::PI * t).cos())
+        } else {
+            self.pluck_force = 0.0;
+            0.0
+        }
+    }
+
     pub fn len_a(&self) -> f64 {
         self.len_a
     }
@@ -478,8 +538,8 @@ impl BowedWaveguide {
             return Err("частота должна быть положительной");
         }
         let round_trip = self.fs / f0;
-        let len_b = (self.beta * round_trip / 2.0).max(4.0);
-        let len_a = ((round_trip - self.loss.delay) / 2.0 - len_b).max(4.0);
+        let len_b = (self.beta * round_trip / 2.0).max(2.0);
+        let len_a = ((round_trip - self.loss.delay) / 2.0 - len_b).max(2.0);
         if len_a + len_b + 8.0 > self.max_delay {
             return Err("строй ниже того, под который заведены буферы");
         }
@@ -495,16 +555,13 @@ impl BowedWaveguide {
     }
 
     fn apply_lengths(&mut self) {
-        let len_b = (self.beta * self.round_trip / 2.0).max(4.0);
-        let len_a = ((self.round_trip - self.loss.delay) / 2.0 - len_b).max(4.0);
-        if self.hair_width > 0.0 {
-            let shrink = self.hair.n() as f64 / 2.0;
-            self.len_b = (len_b - shrink).max(4.0);
-            self.len_a = (len_a - shrink).max(4.0);
+        let shrink = if self.hair_width > 0.0 && self.hair.n() > 1 {
+            self.hair.n() as f64 / 2.0
         } else {
-            self.len_b = len_b;
-            self.len_a = len_a;
-        }
+            0.0
+        };
+        self.len_b = (self.beta * self.round_trip / 2.0 - shrink).max(2.0);
+        self.len_a = ((self.round_trip - self.loss.delay) / 2.0 - 2.0 * shrink - self.len_b).max(2.0);
     }
 
     pub fn reset(&mut self) {
@@ -523,6 +580,7 @@ impl BowedWaveguide {
         self.hair.reset();
         self.prev_v_rel = 0.0;
         self.hair_z = 0.0;
+        self.cancel_pluck();
     }
 
     /// Один отсчёт. Возвращает (сила на подставке, состояние контакта).
@@ -566,8 +624,9 @@ impl BowedWaveguide {
             (contact, v_a + half, v_b + half)
         };
 
-        self.b_right.push(inj_bridge);
-        self.a_left.push(inj_nut);
+        let finger = self.finger_force() * self.admittance;
+        self.b_right.push(inj_bridge + finger);
+        self.a_left.push(inj_nut + finger);
         if let Some(t) = self.torsion.as_mut() {
             t.step(contact.force);
         }
@@ -754,7 +813,7 @@ mod tests {
         let (dv, y_eff) = hair_load(v_bow, v_free, 0.0, k, dt, y);
         let c = friction::solve(dv, 4.0, y_eff, &rosin, 0.0);
         assert!((total - c.force).abs() < 1e-12);
-        assert!((hair.z[0] - total / k).abs() < 1e-15);
+        assert!((hair.z - total / k).abs() < 1e-15);
     }
 
     #[test]

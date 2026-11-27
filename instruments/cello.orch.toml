@@ -1,0 +1,230 @@
+# Паспорт инструмента les.orchestra — ВИОЛОНЧЕЛЬ 4/4, оркестровая установка
+# Всё в СИ. Числа — физические параметры полноразмерной виолончели 4/4.
+
+[meta]
+schema      = "orch/1"
+id          = "cello.orchestral.4-4"
+name        = "Виолончель 4/4 (оркестровая)"
+family      = "bowed-string"
+calibration = "uncalibrated"   # uncalibrated | fitted:<dataset-id>
+
+# ─────────────────────────────────────────────── СТРУНЫ
+# tension выводится из tuning, L и mu; задай любые два из трёх — третье решается.
+[strings]
+count        = 4
+scale_length = 0.690      # м, мензура (гайка → подставка)
+afterlength  = 0.115      # м, подставка → подгрифок (имеет свои моды)
+action_g     = 0.0045     # м, высота над грифом у A3
+action_e     = 0.0070     # м, у C2
+
+[[strings.string]]
+name       = "A3"
+tuning_hz  = 220.00
+mu         = 0.001911     # кг/м, линейная плотность (оркестровое натяжение A ~18 кгс)
+tension    = 176.0        # Н
+EI         = 5.0e-5       # Н·м², изгибная жёсткость → инармоничность
+damp_air   = 0.40         # 1/с, вязкое сопротивление воздуха
+damp_int   = 2.0e-5       # внутренние потери материала (частотно-зависимые)
+core       = "steel-rope"
+winding    = "chrome-steel"
+
+[[strings.string]]
+name       = "D3"
+tuning_hz  = 146.83
+mu         = 0.003532
+tension    = 145.0
+EI         = 8.5e-5
+damp_air   = 0.38
+damp_int   = 2.2e-5
+core       = "steel-rope"
+winding    = "chrome-steel"
+
+[[strings.string]]
+name       = "G2"
+tuning_hz  = 98.00
+mu         = 0.007381
+tension    = 135.0
+EI         = 1.8e-4
+damp_air   = 0.35
+damp_int   = 2.5e-5
+core       = "steel-rope"
+winding    = "chrome-steel"
+
+[[strings.string]]
+name       = "C2"
+tuning_hz  = 65.41
+mu         = 0.015955
+tension    = 130.0
+EI         = 3.5e-4
+damp_air   = 0.32
+damp_int   = 2.8e-5
+core       = "steel-rope"
+winding    = "chrome-steel"
+
+# ─────────────────────────────────────────────── МАТЕРИАЛЫ (ортотропные)
+[materials.spruce_top]
+label     = "Ель (Picea abies), резонансная"
+rho       = 430.0         # кг/м³
+E1        = 12.8e9        # Па
+E2        = 0.85e9
+G12       = 0.74e9
+nu12      = 0.37
+eta       = 0.011
+eta_slope = 0.15
+
+[materials.maple_back]
+label     = "Клён (Acer pseudoplatanus)"
+rho       = 640.0
+E1        = 11.2e9
+E2        = 1.85e9
+G12       = 1.05e9
+nu12      = 0.39
+eta       = 0.008
+eta_slope = 0.12
+
+[materials.ebony]
+label = "Эбен (гриф, подставка не из него)"
+rho   = 1150.0
+E1    = 17.0e9
+E2    = 2.4e9
+G12   = 1.6e9
+nu12  = 0.35
+eta   = 0.010
+
+# ─────────────────────────────────────────────── КОРПУС
+[body]
+outline       = "violin-corner"
+body_length   = 0.755             # м
+upper_bout    = 0.345
+middle_bout   = 0.240
+lower_bout    = 0.440
+rib_height_up = 0.118             # обечайки у верхнего клоца
+rib_height_lo = 0.124             # у нижнего
+cavity_volume = 0.0120            # м³ (чистый внутренний воздушный объём с вычетом клёцев и сводов)
+
+[body.top]
+material   = "spruce_top"
+arch_height = 0.0198              # м, высота свода
+thickness_map = { center = 0.00478, upper_bout = 0.00405, middle = 0.00368, lower_bout = 0.00423, edge = 0.00322 }
+
+[body.top.f_holes]
+style      = "violin"
+length     = 0.125                # м
+area       = 0.00633              # м² суммарно (обе) — главный драйвер A0
+center_x   = 0.065                # м от центральной оси
+center_y   = 0.035                # м от линии подставки (+ вверх)
+
+[body.top.bass_bar]
+material   = "spruce_top"
+length     = 0.580
+height_max = 0.027
+height_end = 0.004
+width      = 0.011
+offset_x   = -0.038               # м от оси, под басовой ногой подставки
+
+[body.back]
+material    = "maple_back"
+arch_height = 0.024
+thickness_map = { center = 0.00650, upper_bout = 0.00526, middle = 0.00470, lower_bout = 0.00560, edge = 0.00403 }
+
+[body.ribs]
+material  = "maple_back"
+thickness = 0.0022
+linings   = true
+
+[body.soundpost]                  # душка
+material = "spruce_top"
+diameter = 0.011
+x        =  0.034                 # м от оси, под дискантовой ногой
+y        = -0.014                 # м, позади линии подставки
+preload  = 16.0                   # Н, преднатяг → жёсткость связи дека↔дно
+
+[body.varnish]
+mass_per_area = 0.25              # кг/м² — добавочная масса
+damping_add   = 0.003             # прибавка к eta
+
+# ─────────────────────────────────────────────── ПОДСТАВКА
+[bridge]
+material     = "maple_back"
+height       = 0.090              # м
+mass         = 0.065              # кг (с опорами, клиньями и приведённой массой струн/подгрифка)
+foot_spacing = 0.070              # м
+waist_width  = 0.038              # ширина талии → частота rocking-моды (2011 Гц, коридор 2000..3500 Гц)
+cutouts      = "french"
+adjusters    = false
+mute         = { enabled = false, mass = 0.015, position = "top" }
+
+# ─────────────────────────────────────────────── ПОДГРИФОК, ГРИФ, ШЕЙКА
+[tailpiece]
+material   = "ebony"
+mass       = 0.080
+wire_stiff = 2.5e6                # Н/м, петля
+
+[neck]
+material        = "maple_back"
+mass            = 0.55
+bending_freq    = 110.0           # Гц, первая изгибная мода шейки
+bending_q       = 30.0
+fingerboard_mat = "ebony"
+fingerboard_len = 0.590
+
+# ─────────────────────────────────────────────── ВОЗДУХ И ИЗЛУЧЕНИЕ
+[air]
+temperature     = 20.0            # °C → скорость звука
+humidity        = 0.50            # доля
+wall_compliance = 1.0
+
+[radiation]
+model     = "multipole"
+mic_dist  = 1.2                   # м
+mic_angle = { az = 15.0, el = 10.0 }
+mic_model = "large-diaphragm-cardioid"
+
+[environment]
+temp_coeff_E    = -3.0e-4
+humid_coeff_E   = -0.25
+humid_coeff_rho = 0.08
+
+# ─────────────────────────────────────────────── СМЫЧОК И ЖЕСТ
+[bow]
+type           = "french"
+hair_width     = 0.014            # м — согласовано с BOW_HAIR_WIDTH ядра
+hair_count     = 185
+hair_tension   = 48.0             # Н
+rosin          = "cellist-amber"
+friction_model = "thermo-elastic"
+mu_static      = 0.85
+mu_dynamic     = 0.28
+v0             = 0.02             # м/с — скорость Штрибека (совпадает с Rosin::default ядра)
+rosin_wear     = 0.0
+
+[bow.defaults]
+force         = 1.06              # Н (середина клина Гельмгольца при beta=0.09)
+velocity      = 0.05              # м/с
+beta          = 0.090
+tilt          = 15.0
+
+[pluck]
+finger_width  = 0.012             # м
+flesh_stiff   = 1.2e4             # Н/м
+nail          = 0.0
+position      = 0.15
+
+# ─────────────────────────────────────────────── ДВИЖОК
+[engine]
+modes_max        = 200
+string_poles     = 2
+torsional        = true
+body_feedback    = true
+sympathetic      = true
+oversampling     = 2
+compiler         = "fast"
+
+[targets]
+status = "provisional-literature"
+A0_hz       = 98.0                # ±2 %
+B1_minus_hz = 175.0               # ±2 %
+B1_plus_hz  = 210.0               # ±2 %
+bridge_hill = [ 1800.0, 3200.0 ]  # Гц, форманты корпуса
+wolf_note   = "E3"                # волк у виолончели обычно в районе E3–F3 (~165–175 Гц)
+inharm_B_E1 = 3.2e-5

@@ -106,7 +106,7 @@ middle_bout   = 0.360
 lower_bout    = 0.660
 rib_height_up = 0.185             # обечайки у верхнего клоца
 rib_height_lo = 0.215             # у нижнего
-cavity_volume = 0.108             # м³ — считается из обвода и сводов, можно задать явно
+cavity_volume = 0.088             # м³ — внутренний объём с вычетом клёцев и сводов
 
 [body.top]
 material   = "spruce_top"
@@ -117,7 +117,7 @@ thickness_map = { center = 0.0078, upper_bout = 0.0068, middle = 0.0062, lower_b
 [body.top.f_holes]
 style      = "violin"
 length     = 0.230                # м
-area       = 0.0068               # м² суммарно (обе) — главный драйвер A0
+area       = 0.0080               # м² суммарно (обе) — главный драйвер A0
 center_x    = 0.115               # м от центральной оси
 center_y    = 0.060               # м от линии подставки (+ вверх)
 
@@ -203,12 +203,13 @@ rosin         = "dark-bass"       # профиль трения
 friction_model = "thermo-elastic" # coulomb | friedlander | thermo-elastic
 mu_static     = 0.85
 mu_dynamic    = 0.28
+v0            = 0.02              # м/с — скорость Штрибека (совпадает с Rosin::default ядра)
 rosin_wear    = 0.0               # 0…1, накапливается при игре
 
 [bow.defaults]                    # стартовая точка, дальше — из MPE/OSC
-force         = 1.6               # Н
-velocity      = 0.22              # м/с
-beta          = 0.075             # позиция x/L: 0.04 sul pont … 0.18 sul tasto
+force         = 1.60              # Н (середина клина Гельмгольца при beta=0.09)
+velocity      = 0.05              # м/с
+beta          = 0.090             # позиция x/L: 0.04 sul pont … 0.18 sul tasto
 tilt          = 12.0              # градусы наклона трости
 
 [pluck]

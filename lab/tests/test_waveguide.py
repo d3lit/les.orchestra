@@ -255,6 +255,56 @@ def test_one_slip_per_period_holds_across_the_playable_wedge(spec):
     assert clean / total > 0.75, f"один срыв лишь на {clean}/{total} узлов клина"
 
 
+def _wide(spec, force, beta, width, seconds=2.2):
+    bs = waveguide.WideBowedString(
+        spec,
+        FS,
+        bow.BowGesture(force=force, velocity=0.05, beta=beta, width=width, rosin=ROSIN),
+    )
+    out = bs.render(int(seconds * FS))
+    return bs, out
+
+
+def _slips_smoothed(slip, f0, frac=0.2):
+    """Счёт срывов по средней скорости ленты: абсолютный ноль там не бывает."""
+    s = settled(slip)
+    thr = frac * np.percentile(np.abs(s), 95)
+    st = np.abs(s) < thr
+    onsets = np.flatnonzero(st[:-1] & ~st[1:])
+    return len(onsets) / (len(s) / FS * f0)
+
+
+def test_single_hair_point_matches_point_contact(spec):
+    """N = 1 на ленте — тот же контакт, что BowedString, первые отсчёты."""
+    n = int(0.05 * FS)
+    g = bow.BowGesture(force=4.6, velocity=0.05, beta=0.0909, width=0.0, rosin=ROSIN)
+    point = waveguide.BowedString(spec, FS, g)
+    wide = waveguide.WideBowedString(spec, FS, g)
+    yp = point.render(n)
+    yw = wide.render(n)
+    assert wide.bow_patch.n == 1
+    err = np.max(np.abs(yp - yw))
+    assert err < 1e-9, f"расхождение {err}"
+
+
+def test_eight_mm_ribbon_cleans_the_double_slip_island(spec):
+    """На островке 1.6 Н / beta 0.09 точка двоит, лента 8 мм — почти один срыв.
+
+    14 мм (дефолт тембра) островок не снимает, 8 мм снимает. Ширину плагина
+    не двигаем: это про режим, не про яркость (docs/DECISIONS.md #20).
+    """
+    point, _ = play(spec, 1.6, 0.09, seconds=2.2)
+    s = settled(point.contact_slip)
+    st = np.abs(s) < 1e-12
+    point_slips = len(np.flatnonzero(st[:-1] & ~st[1:])) / (len(s) / FS * spec.f0)
+    assert point_slips > 1.5, f"точка уже не двоит: {point_slips:.3f}"
+
+    wide, _ = _wide(spec, 1.6, 0.09, width=0.008)
+    assert wide.bow_patch.n == 4
+    wide_slips = _slips_smoothed(wide.contact_slip, spec.f0)
+    assert 0.9 < wide_slips < 1.3, f"лента 8 мм: {wide_slips:.3f} срыва"
+
+
 def test_slip_phase_lasts_beta_of_the_period(spec):
     """Длина самой фазы скольжения обязана быть примерно beta*T."""
     beta = 0.09
@@ -357,7 +407,9 @@ def test_wide_bow_darkens_the_tone(spec, body_parts):
         freqs = np.fft.rfftfreq(len(seg), 1.0 / FS)
         return float(np.dot(mag, freqs) / mag.sum())
 
-    assert centroid(0.020) < centroid(0.0002)
+    # Две настоящие ленты, не «почти точка»: N=1 больше не укорачивает участки,
+    # и сравнение с 0.2 мм меряло строй, а не размазывание угла.
+    assert centroid(0.020) < centroid(0.008)
 
 
 def test_wide_bow_keeps_the_tone_harmonic(spec, body_parts):

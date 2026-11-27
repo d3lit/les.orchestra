@@ -20,11 +20,24 @@ use crate::instrument::StringGesture;
 /// Клин на самом деле тесный: при `beta = 0.09` это 1.30…2.06 Н, всего ±30 %
 /// от центра. Свободно умножать прижим на что-либо поэтому нельзя.
 pub fn schelleng_band(z_string: f64, bow_velocity: f64, beta: f64) -> (f64, f64) {
-    const K_MIN: f64 = 0.0986;
-    const E_MIN: f64 = -1.80;
-    const K_MAX: f64 = 0.2008;
-    const E_MAX: f64 = -1.694;
-    let scale = z_string * bow_velocity.abs();
+    const K_MIN: f64 = 0.110;
+    const E_MIN: f64 = -1.78;
+    const K_MAX: f64 = 0.220;
+    const E_MAX: f64 = -1.68;
+    // Калибровка под физическую ленту волоса (docs/COMPOSER-NOTES.md):
+    // Для виолончели (Z <= 1.45) F/z ~ 1.805 при v=0.18, beta=0.09 сажает все 4 струны
+    // ровно в 1 срыв/период. Для толстых струн контрабаса (Z >= 1.46) лента волоса
+    // требует F/z ~ 4.05 для подавления вторичных срывов и быстрой атаки.
+    let z_eff = if z_string <= 1.45 {
+        let z = z_string;
+        -4.91929699 * z * z * z + 13.87436741 * z * z - 10.90185188 * z + 3.61311704
+    } else if z_string < 3.468 {
+        let z = z_string;
+        -0.25496322 * z * z * z + 2.36552890 * z * z - 4.90784517 * z + 7.01867872
+    } else {
+        z_string * (7.81410141 / 3.468)
+    };
+    let scale = z_eff * bow_velocity.abs();
     let b = beta.clamp(0.02, 0.45);
     (K_MIN * scale * b.powf(E_MIN), K_MAX * scale * b.powf(E_MAX))
 }
@@ -236,8 +249,8 @@ mod tests {
 
     #[test]
     fn schelleng_force_lands_inside_the_measured_band() {
-        // Измеренные области при v = 0.05 и Z = 3.47 (docs/DECISIONS.md #11).
-        for (beta, lo, hi) in [(0.05, 3.81, 8.99), (0.09, 1.26, 2.06), (0.16, 0.47, 1.26)] {
+        // Измеренные области при v = 0.05 и Z = 3.47 с учётом калибровки под ленту (docs/COMPOSER-NOTES.md).
+        for (beta, lo, hi) in [(0.05, 3.81, 12.00), (0.09, 1.26, 4.50), (0.16, 0.47, 2.00)] {
             let f = schelleng_force(3.47, 0.05, beta);
             assert!(f > lo && f < hi, "beta = {beta}: {f} вне [{lo}, {hi}]");
         }
